@@ -6607,11 +6607,13 @@ function repEsc(t){ return jlxEsc(t); } // [2026-11-22 LOT6-TEXTE] voir gestionn
 // Postes ni obligatoires ni facultatifs dans la config mais que la vue n'affiche pas en rouge (couverture non systématique)
 const REP_SOFT=['admin','circuit','u3-5'];
 const REP_COLS={
-  1:[{h:'Coord jour',pids:['coord','doub-coord','we-coord'],keys:{'doub-coord':'dbl.'},w:11},
+  1:[{h:'Coord jour',pids:['coord','doub-coord','we-coord'],keys:{'doub-coord':'dbl.'},w:10},
      {h:'SMUR 8h-19h',pids:['smur-j','doub-smur'],keys:{'doub-smur':'dbl.'},w:11},
      {h:'SATMU jour',pids:['satmu-j'],w:8},
-     {h:'A-D',pids:['a','d','doubl-u-ad'],keys:{a:'A',d:'D','doubl-u-ad':'dbl.'},w:15,doublU:1},
+     {h:'A-D',pids:['a','d','doubl-u-ad'],keys:{a:'A',d:'D','doubl-u-ad':'dbl.'},w:14,doublU:1},
      {h:'B-C',pids:['b','c','doubl-u-bc'],keys:{b:'B',c:'C','doubl-u-bc':'dbl.'},w:12},
+     // [2026-11-30] Colonne « Poly » (nouveau poste 8h-16h, comme dans la répartition d'Adeline de janvier 2027) : entre B-C et Projets
+     {h:'Poly',sub:'8h-16h',pids:['poly'],w:6},
      {h:'Projets',exc:'proj',w:8},
      {h:'Coord.',sub:'garde nuit',pids:['coord-n','we-coord'],night:1,w:10},
      {h:'SMUR',sub:'garde nuit',pids:['smur-n','we-smur-sat','we-smur-sun'],w:10},
@@ -29162,18 +29164,19 @@ function exportSuperviseursPDF(){
     ?[join(dk,['we-coord']),join(dk,['we-smur-sat','we-smur-sun']),join(dk,['we-satmu'])]
     :[join(dk,['coord-n']),join(dk,['smur-n']),join(dk,['satmu-n'])];
   const dayLbl=x=>`${DS[x.dow]} ${String(x.d).padStart(2,'0')}`;
-  let p2=`<table class="rep"><colgroup><col style="width:17mm"><col style="width:30mm"><col style="width:30mm"><col style="width:20mm"><col style="width:42mm"><col style="width:42mm"><col style="width:30mm"><col style="width:28mm"><col style="width:28mm"><col style="width:28mm"></colgroup>
-    <tr><th colspan="7" class="h0">RÉPARTITION MÉDICALE ${monthLabel}</th><th colspan="3" class="h0">GARDES NUIT</th></tr>
-    <tr><th></th><th>COORD JOUR</th><th>SMUR 8h-19h</th><th>SATMU JOUR</th><th>A-D</th><th>B-C</th><th>Projets</th><th>COORD.</th><th>SMUR</th><th>SATMU</th></tr>`;
+  // [2026-11-30] Colonne « Poly » (8h-16h) entre B-C et Projets, comme dans la répartition d'Adeline (janvier 2027)
+  let p2=`<table class="rep"><colgroup><col style="width:17mm"><col style="width:28mm"><col style="width:28mm"><col style="width:20mm"><col style="width:40mm"><col style="width:40mm"><col style="width:18mm"><col style="width:28mm"><col style="width:26mm"><col style="width:26mm"><col style="width:26mm"></colgroup>
+    <tr><th colspan="8" class="h0">RÉPARTITION MÉDICALE ${monthLabel}</th><th colspan="3" class="h0">GARDES NUIT</th></tr>
+    <tr><th></th><th>COORD JOUR</th><th>SMUR 8h-19h</th><th>SATMU JOUR</th><th>A-D</th><th>B-C</th><th>Poly</th><th>Projets</th><th>COORD.</th><th>SMUR</th><th>SATMU</th></tr>`;
   days.forEach(x=>{const {dk,we}=x;
     // Les présences Admin/Projets/SIMU d'un chef ou adjoint sont déjà dans « Chef et adjoints » → pas en double ici.
     const proj=exc(dk).filter(e=>!isFranco(e.label)&&!/admin matin|conseil/i.test(e.label||'')&&!placedExc(dk,e)
       &&!(SUP_CHEF_PRESENCE_RE.test(e.label||'')&&docById(e.docId)&&isChefOn(docById(e.docId),dk)))
       .reduce((acc,e)=>{const g=acc.find(a=>a.l===e.label);if(g)g.w.push(ini(e.docId));else acc.push({l:e.label,w:[ini(e.docId)]});return acc;},[])
       .map(g=>`${g.l} : ${g.w.join('+')}`).join(' ; ');
-    const cols=we?[join(dk,['we-coord']),'','','','',proj]
-      :[join(dk,['coord','doub-coord']),join(dk,['smur-j','doub-smur']),join(dk,['satmu-j']),join(dk,['a','d','doubl-u-ad']),join(dk,['b','c','doubl-u-bc']),proj];
-    p2+=`<tr${we?' class="we"':''}><td class="dy">${dayLbl(x)}</td>${cols.concat(nightCols(dk)).map((v,i)=>`<td${i===5?' class="pj"':''}>${E(v)}</td>`).join('')}</tr>`;});
+    const cols=we?[join(dk,['we-coord']),'','','','','',proj]
+      :[join(dk,['coord','doub-coord']),join(dk,['smur-j','doub-smur']),join(dk,['satmu-j']),join(dk,['a','d','doubl-u-ad']),join(dk,['b','c','doubl-u-bc']),join(dk,['poly']),proj];
+    p2+=`<tr${we?' class="we"':''}><td class="dy">${dayLbl(x)}</td>${cols.concat(nightCols(dk)).map((v,i)=>`<td${i===6?' class="pj"':''}>${E(v)}</td>`).join('')}</tr>`;});
   p2+=`</table>`;
 
   // ── Page 3 : gardes soirs / WE ──
