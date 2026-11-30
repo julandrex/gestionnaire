@@ -7437,7 +7437,8 @@ function showProgAlertesModal(){
 function renderAlerts(){
   const allItems=getAllConflicts();
   const progItems=allItems.filter(i=>i.title==='Progression annuelle < 90%');
-  const items=allItems.filter(i=>i.title!=='Progression annuelle < 90%');
+  const items=allItems.filter(i=>i.title!=='Progression annuelle < 90%')
+    .concat(typeof _epfAlertesItems==='function'?_epfAlertesItems():[]); // [2026-11-29 ECHANGE-PLUS-FAISABLE] demandes d'échange devenues impossibles (tous les mois)
   const d2=dim(cy,cm); let t=0,c=0;
   for(let d=1;d<=d2;d++){
     const dk=dkey(cy,cm,d);
@@ -7450,7 +7451,7 @@ function renderAlerts(){
   items.sort(function(a,b){ return (a.type in _rangGravite?_rangGravite[a.type]:3)-(b.type in _rangGravite?_rangGravite[b.type]:3); });
   const _nErr=items.filter(i=>i.type==='err').length, _nWarn=items.filter(i=>i.type==='warn').length+(progItems.length?1:0);
   const _couverture={type:'ok',title:'Couverture',desc:`${c}/${t} postes (${Math.round(c/Math.max(t,1)*100)}%)`};
-  const _ligne=i=>`<div class="ap-item ap-${i.type}"><div class="ap-t">${i.title}</div><div class="ap-d">${i.desc}</div></div>`;
+  const _ligne=i=>`<div class="ap-item ap-${i.type}"${i.clic?` style="cursor:pointer;" title="Ouvrir l'onglet Échanges" onclick="${i.clic}"`:''}><div class="ap-t">${i.title}</div><div class="ap-d">${i.desc}</div></div>`;
 
   let html=(_nErr||_nWarn?'<div class="ap-resume" style="font-size:12px;color:var(--t2);margin:0 0 8px;">'+(_nErr?'<b style="color:var(--err,#ef4444);">'+_nErr+' erreur'+(_nErr>1?'s':'')+'</b>':'aucune erreur')+' · '+_nWarn+' avertissement'+(_nWarn>1?'s':'')+'</div>':'')
     +items.map(_ligne).join('');
@@ -24730,6 +24731,160 @@ function _exTitName(r){
   return d?(d.firstname+' '+d.lastname):'ID '+r.target_doctor_id;
 }
 
+/* @@JLX-DEBUT gestionnaire_js/echanges_plus_faisables.js — NE PAS MODIFIER ICI : modifier ce fichier puis lancer « node outils/assembler.js » (lot 6 de l'audit) */
+// [2026-11-29 ECHANGE-PLUS-FAISABLE] Demandes d'échange encore ouvertes devenues impossibles : calculs sans affichage.
+// Demande de G. Sorce (29/11/2026), cas réel : demande de Fanny CHIARADIA (COORD-N du 11/12) restée ouverte alors que le
+// gestionnaire avait mis Lutoff ANTIVILO sur ce poste, à la main. Rien ne prévenait le gestionnaire.
+// Lecture seule : rien n'est écrit en base, rien n'est annulé. Le gestionnaire décide (bouton « Annuler l'échange » existant).
+//
+// Une demande en cours suppose que certains médecins tiennent ENCORE certaines cases du planning :
+//   échange / don          : le demandeur tient le poste proposé (et le 2e poste éventuel) ;
+//   reprise                : le titulaire (accepteur, sinon médecin ciblé) tient le poste à reprendre ;
+//   échange croisé (swap)  : le demandeur tient son poste, l'autre médecin (accepteur, sinon ciblé) tient le poste de retour ;
+//   switch J0 en attente   : l'accepteur tient les postes que le demandeur doit recevoir ce jour-là ;
+//   switch J+1 en attente  : le demandeur tient son poste du lendemain, l'accepteur les siens.
+// On compare au planning de cet ordinateur (`shifts`, médecins notés par leur local_id ; les demandes, par doctors.id).
+// Une case tenue par quelqu'un d'autre (ou vide) rend la demande « plus faisable » telle qu'elle est écrite.
+// Postes U3-1 … U3-5 : la demande porte sur un U3 précis ; si le médecin est passé sur un autre U3, la demande reste
+// signalée (l'appliquer écraserait le titulaire actuel de ce U3), avec le poste où il se trouve maintenant (« ailleurs »).
+
+/** Statuts suivis : la demande attend encore une réponse, une validation ou un switch. ('held' : sa proposition choisie,
+    au statut 'accepted', porte les mêmes cases ; 'confirmed' / 'cancelled' / 'archived' : terminée.) */
+var EPF_STATUTS = ['open', 'accepted', 'pending_j1', 'pending_switch'];
+
+function _epfListe(v) {
+  if (v == null || v === '') return [];
+  if (Array.isArray(v)) return v.filter(Boolean);
+  return String(v).split(',').map(function (x) { return x.trim(); }).filter(Boolean);
+}
+
+/** Cases que la demande suppose encore tenues : [{ dk, pid, docId (doctors.id), role, recoit (doctors.id ou null) }].
+    role : 'demandeur' | 'titulaire' | 'accepteur' | 'cible'. recoit : médecin qui doit recevoir la case (pour dire « déjà fait »). */
+function epfCasesTenues(r) {
+  var out = [];
+  if (!r) return out;
+  var autre = r.acceptor_id != null ? r.acceptor_id : r.target_doctor_id;
+  var roleAutre = r.acceptor_id != null ? 'accepteur' : 'cible';
+  var ajoute = function (dk, pids, docId, role, recoit) {
+    if (!dk || docId == null) return;
+    pids.forEach(function (pid) { out.push({ dk: dk, pid: pid, docId: docId, role: role, recoit: recoit == null ? null : recoit }); });
+  };
+  var postes = r.type === 'donation' ? _epfListe(r.proposer_post) : _epfListe(r.proposer_post).concat(_epfListe(r.proposer_post2));
+  if (r.type === 'reprise') {
+    ajoute(r.proposer_date, postes, autre, 'titulaire', r.proposer_id);
+  } else {
+    ajoute(r.proposer_date, postes, r.proposer_id, 'demandeur', autre);
+    if (r.type === 'swap') ajoute(r.counter_date, _epfListe(r.counter_post).concat(_epfListe(r.counter_post2)), autre, roleAutre, r.proposer_id);
+  }
+  if (r.status === 'pending_switch' && r.switch_proposer_post) ajoute(r.proposer_date, _epfListe(r.switch_proposer_post), r.acceptor_id, 'accepteur', r.proposer_id);
+  if (r.status === 'pending_j1' && r.j1_date) {
+    ajoute(r.j1_date, _epfListe(r.j1_proposer_post), r.proposer_id, 'demandeur', r.acceptor_id);
+    ajoute(r.j1_date, _epfListe(r.j1_acceptor_posts), r.acceptor_id, 'accepteur', r.proposer_id);
+  }
+  var vu = {};
+  return out.filter(function (c) { var k = c.dk + '|' + c.pid; if (vu[k]) return false; vu[k] = 1; return true; });
+}
+
+/** Vérifie les demandes en cours contre un planning.
+    demandes : lignes de exchange_requests ; medecins : [{ id, local_id }] ; sh : { 'AAAA-MM-JJ': { poste: local_id } }.
+    Rend { id: { etat, cases: [{ dk, pid, docId, role, attendu, actuel, etat, ailleurs }] } } pour les demandes suivies.
+      etat d'une case : 'ok' (tenue) | 'ko' (tenue par un autre, ou vide) | 'deja' (déjà tenue par celui qui doit la recevoir)
+                        | 'inconnu' (médecin introuvable, ou jour absent du planning chargé)
+      etat de la demande : 'ko' si une case est ko ou deja, sinon 'ok' si une case est ok, sinon 'inconnu'. */
+function epfVerifier(demandes, medecins, sh) {
+  var lid = {};
+  (medecins || []).forEach(function (d) { if (d && d.id != null) lid[d.id] = d.local_id != null ? d.local_id : d.id; });
+  var res = {};
+  (demandes || []).forEach(function (r) {
+    if (!r || EPF_STATUTS.indexOf(r.status) < 0) return;
+    var cases = epfCasesTenues(r).map(function (c) {
+      var o = { dk: c.dk, pid: c.pid, docId: c.docId, role: c.role, attendu: lid[c.docId] != null ? lid[c.docId] : null,
+        actuel: null, etat: 'inconnu', ailleurs: null };
+      var jour = sh ? sh[c.dk] : null;
+      if (o.attendu == null || !jour) return o;
+      var cur = jour[c.pid];
+      o.actuel = (cur == null || cur === '') ? null : cur;
+      if (o.actuel != null && o.actuel == o.attendu) { o.etat = 'ok'; return o; }
+      var recoit = c.recoit != null && lid[c.recoit] != null ? lid[c.recoit] : null;
+      o.etat = (o.actuel != null && recoit != null && o.actuel == recoit) ? 'deja' : 'ko';
+      // Postes interchangeables : le médecin attendu est-il sur un autre poste de la même famille ce jour-là ?
+      var fam = /^u3-\d+$/.test(String(c.pid)) ? 'u3' : null;
+      if (fam) o.ailleurs = Object.keys(jour).find(function (p) { return p !== c.pid && /^u3-\d+$/.test(p) && jour[p] == o.attendu; }) || null;
+      return o;
+    });
+    var a = function (e) { return cases.some(function (c) { return c.etat === e; }); };
+    res[r.id] = { etat: (a('ko') || a('deja')) ? 'ko' : a('ok') ? 'ok' : 'inconnu', cases: cases };
+  });
+  return res;
+}
+
+/** Gravité de l'alerte : demande encore sans réponse = avertissement ; demande acceptée ou switch en attente (le gestionnaire
+    doit la valider, et l'appliquer écraserait le titulaire actuel) = erreur. */
+function epfGravite(r) {
+  return r && r.status === 'open' ? 'warn' : 'err';
+}
+
+var EPF_ROLES = { demandeur: 'le demandeur', titulaire: 'le titulaire', accepteur: 'l\'accepteur', cible: 'le médecin ciblé' };
+
+/** Phrase courte d'une case perdue, sans HTML. noms = { med(doctors.id) → nom, loc(local_id) → nom, poste(pid) → nom, date(dk) → texte }. */
+function epfPhraseCase(c, noms) {
+  var n = noms || {};
+  var med = function (id) { return n.med ? n.med(id) : String(id); }, loc = function (id) { return n.loc ? n.loc(id) : String(id); };
+  var poste = n.poste ? n.poste(c.pid) : c.pid, date = n.date ? n.date(c.dk) : c.dk;
+  var qui = (EPF_ROLES[c.role] || 'le médecin') + ' ' + med(c.docId);
+  var tete = poste + ' du ' + date + ' : ';
+  if (c.etat === 'deja') return tete + 'déjà à ' + loc(c.actuel) + ' dans le planning (' + qui + ' ne l\'a plus)';
+  var ou = c.ailleurs ? ' ; ' + med(c.docId) + ' est maintenant sur ' + (n.poste ? n.poste(c.ailleurs) : c.ailleurs) : '';
+  return tete + (c.actuel == null ? 'le poste est maintenant vide' : 'le poste est maintenant à ' + loc(c.actuel)) + ' (' + qui + ' ne l\'a plus' + ou + ')';
+}
+
+/** Lignes de l'onglet Alertes : [{ type, title, desc (texte brut), id, dk }], de la plus proche à la plus lointaine. */
+function epfAlertes(demandes, verif, noms) {
+  var out = [];
+  (demandes || []).forEach(function (r) {
+    var v = verif && verif[r.id];
+    if (!v || v.etat !== 'ko') return;
+    var perdues = v.cases.filter(function (c) { return c.etat === 'ko' || c.etat === 'deja'; });
+    out.push({ type: epfGravite(r), title: 'Échange plus faisable', id: r.id, dk: perdues[0].dk,
+      desc: perdues.map(function (c) { return epfPhraseCase(c, noms); }).join(' ; ') + '. Suggestion : annuler la demande (onglet Échanges).' });
+  });
+  return out.sort(function (a, b) { return a.dk < b.dk ? -1 : a.dk > b.dk ? 1 : 0; });
+}
+/* @@JLX-FIN gestionnaire_js/echanges_plus_faisables.js */
+// [2026-11-29 ECHANGE-PLUS-FAISABLE] Affichage (calculs : zone ci-dessus). Demandes en cours lues au démarrage par
+// refreshPendingBadges, puis à chaque ouverture de l'onglet Échanges ; comparées au planning de cet ordinateur à chaque
+// affichage, donc l'alerte apparaît dès que le gestionnaire réattribue la case à la main.
+var _epfDem=null, _epfMed=null;
+function _epfNoms(){
+  var med=function(id){ var d=(_epfMed||_exchDocs||[]).find(function(x){ return x.id==id; }); return d?((d.firstname||'')+' '+(d.lastname||'')).trim():'médecin inconnu'; };
+  var loc=function(id){ var d=docs.find(function(x){ return x.id==id; }); return d?(d.firstname+' '+d.lastname):'médecin n° '+id; };
+  return {med:med,loc:loc,poste:_exPn,date:formatDate};
+}
+function _epfVerif(r){ var v=epfVerifier([r],_epfMed||_exchDocs,shifts); return v[r.id]||null; }
+// Lignes de l'onglet Alertes (cliquables : ouvrent l'onglet Échanges sur le jour de la demande)
+function _epfAlertesItems(){
+  try{
+    if(!_epfDem||!_epfDem.length) return [];
+    var noms=_epfNoms();
+    return epfAlertes(_epfDem,epfVerifier(_epfDem,_epfMed,shifts),noms).map(function(a){
+      return {type:a.type,title:a.title,desc:escHtml(a.desc),clic:'_epfOuvrir(\''+String(a.dk).replace(/[^0-9-]/g,'')+'\')'};
+    });
+  }catch(e){ console.warn('échanges plus faisables :',e); return []; }
+}
+function _epfOuvrir(dk){ _exchGrpOpen['jour|'+dk]=true; gotoView('exchanges',document.getElementById('sb-exchanges')); }
+// Bandeau d'une carte d'échange
+function _epfBandeauHtml(r){
+  var v=_epfVerif(r); if(!v||v.etat!=='ko') return '';
+  var noms=_epfNoms(), perdues=v.cases.filter(function(c){ return c.etat==='ko'||c.etat==='deja'; });
+  var conseil=r.status==='open'?'annuler la demande avec le bouton « Annuler l\'echange » ci-dessous'
+    :'ne pas l\'appliquer (elle écraserait le titulaire actuel) : refusez ou annulez avec les boutons ci-dessous, puis annulez la demande';
+  return '<div data-epf="ko" style="margin:0 0 10px;background:rgba(239,68,68,.08);border:1px solid var(--err);border-left:4px solid var(--err);border-radius:8px;padding:8px 12px;font-size:12px;line-height:1.6;">'
+    +'<div style="font-weight:800;color:var(--err);">⛔ Plus faisable</div>'
+    +perdues.map(function(c){ return '<div style="color:var(--t1);">'+escHtml(epfPhraseCase(c,noms))+'.</div>'; }).join('')
+    +'<div style="color:var(--t2);margin-top:2px;">Suggestion : '+conseil+'. Rien n\'est annulé automatiquement.</div>'
+    +'</div>';
+}
+
 /* @@JLX-DEBUT gestionnaire_js/base_client.js — NE PAS MODIFIER ICI : modifier ce fichier puis lancer « node outils/assembler.js » (lot 6 de l'audit) */
 // [2026-09-11] Un SEUL client : les 3 resyncs du démarrage appelaient getSbClient en même
 // temps et en créaient chacune un — sans conséquence en anon, mais avec Supabase Auth
@@ -25312,10 +25467,15 @@ function renderLogs(){
 async function refreshPendingBadges(){
   try{
     const sb=await getSbClient(); if(!sb) return;
-    const [ex,de]=await Promise.all([
+    const [ex,de,epf,epfMed]=await Promise.all([
       sb.from('exchange_requests').select('id',{count:'exact',head:true}).eq('hospital_id',currentHospitalId).in('status',['open','accepted']),
-      sb.from('desiderata_requests').select('id',{count:'exact',head:true}).eq('hospital_id',currentHospitalId).eq('status','pending')
+      sb.from('desiderata_requests').select('id',{count:'exact',head:true}).eq('hospital_id',currentHospitalId).eq('status','pending'),
+      // [2026-11-29 ECHANGE-PLUS-FAISABLE] demandes en cours, pour l'onglet Alertes dès le chargement
+      sb.from('exchange_requests').select('*').eq('hospital_id',currentHospitalId).in('status',EPF_STATUTS),
+      sb.from('doctors').select('id,local_id,firstname,lastname').eq('hospital_id',currentHospitalId)
     ]);
+    if(epf&&!epf.error&&epfMed&&!epfMed.error){ _epfDem=epf.data||[]; _epfMed=epfMed.data||[]; try{ renderAlerts(); }catch(e){} }
+    else console.warn('refreshPendingBadges échanges en cours :',((epf&&epf.error)||(epfMed&&epfMed.error)||{}).message);
     const put=(dotId,badgeId,n)=>{ const d=document.getElementById(dotId), b=document.getElementById(badgeId);
       if(d){ d.textContent=n; d.style.display=n>0?'':'none'; }
       if(b){ b.textContent=n+' en attente'; b.style.display=n>0?'':'none'; } };
@@ -25349,6 +25509,8 @@ async function loadExchanges(){
     _exchData = data || [];
     _exchArchived = archivedData || [];
     _exchDocs = exchDocs || [];
+    _epfDem = _exchData.filter(function(r){ return EPF_STATUTS.indexOf(r.status)>=0; }); _epfMed = _exchDocs; // [2026-11-29 ECHANGE-PLUS-FAISABLE]
+    try{ renderAlerts(); }catch(e){}
     renderExchanges();
     // Badge dans la sidebar
     const pending = _exchData.filter(r=>r.status==='open'||r.status==='accepted').length;
@@ -25786,12 +25948,15 @@ function _exchGrpToggle(el){ _exchGrpOpen[el.dataset.grp]=el.open; var f=el.quer
 // le demandeur a choisi une proposition, ou le médecin ciblé a accepté) ; il ne reste que la décision du gestionnaire.
 // Les switchs lancés par le gestionnaire (pending_j1 / pending_switch) attendent encore les médecins : pastille à part.
 function _exchNbs(g){
-  var n={val:0,sw:0,att:0};
+  var n={val:0,sw:0,att:0,ko:0};
   g.forEach(function(r){ if(r.status==='accepted') n.val++; else if(r.status==='pending_j1'||r.status==='pending_switch') n.sw++; else if(r.status==='open') n.att++; });
+  // [2026-11-29 ECHANGE-PLUS-FAISABLE] demandes dont le planning n'a plus le titulaire attendu
+  try{ g.forEach(function(r){ var v=_epfVerif(r); if(v&&v.etat==='ko') n.ko++; }); }catch(e){}
   return n;
 }
 function _exchPills(n){
-  return (n.val?' <span data-pill="val" style="background:var(--accent);color:#fff;border-radius:8px;padding:1px 7px;font-size:11px;font-weight:700;white-space:nowrap;">'+n.val+' à valider</span>':'')
+  return (n.ko?' <span data-pill="ko" title="Le planning n’a plus le titulaire attendu : demande à annuler" style="background:var(--err);color:#fff;border-radius:8px;padding:1px 7px;font-size:11px;font-weight:700;white-space:nowrap;">⛔ '+n.ko+' plus faisable'+(n.ko>1?'s':'')+'</span>':'')
+    +(n.val?' <span data-pill="val" style="background:var(--accent);color:#fff;border-radius:8px;padding:1px 7px;font-size:11px;font-weight:700;white-space:nowrap;">'+n.val+' à valider</span>':'')
     +(n.sw?' <span data-pill="sw" style="background:rgba(249,115,22,.16);color:#ea580c;border-radius:8px;padding:1px 7px;font-size:11px;font-weight:700;white-space:nowrap;">'+n.sw+' switch en attente</span>':'')
     +(n.att?' <span data-pill="att" style="background:var(--bg3);color:var(--t2);border-radius:8px;padding:1px 7px;font-size:11px;white-space:nowrap;">'+n.att+' en attente</span>':'');
 }
@@ -25830,7 +25995,7 @@ function _exchGroupsHtml(list, card){
           +' <span style="font-weight:500;color:var(--t3);">· '+x.g.length+' demandes</span>'+_exchPills(nx)+'</div>':'')
         +_exchFanHtml(x.g,dk,x.pid,x.hid,x.hName)+x.g.map(card).join('')+'</div>';
     }).join('');
-    return '<details data-grp="'+repEsc(gk)+'"'+(on?' open':'')+' ontoggle="_exchGrpToggle(this)" style="border:1px solid var(--line2);border-left:3px solid '+(n.val?'var(--accent)':'var(--line2)')+';border-radius:10px;margin:0 0 8px;background:var(--bg2);">'
+    return '<details data-grp="'+repEsc(gk)+'"'+(on?' open':'')+' ontoggle="_exchGrpToggle(this)" style="border:1px solid var(--line2);border-left:3px solid '+(n.ko?'var(--err)':n.val?'var(--accent)':'var(--line2)')+';border-radius:10px;margin:0 0 8px;background:var(--bg2);">'
       +'<summary style="cursor:pointer;padding:9px 12px;font-size:13px;font-weight:700;color:var(--t1);display:flex;align-items:center;gap:8px;">'
       +'<span data-fl style="flex-shrink:0;width:10px;">'+(on?'▾':'▸')+'</span>'
       +'<span style="flex-shrink:0;white-space:nowrap;">📅 '+(dk&&dk!=='undefined'&&dk!=='null'?formatDate(dk):'?')+'</span>'
@@ -26261,7 +26426,9 @@ function renderExchCard(r, TYPE_LBL, STATUS_LBL, STATUS_COL){
     actions='<button onclick="cancelExchangeMgr(\''+r.id+'\')" style="background:transparent;border:1px solid var(--err);color:var(--err);border-radius:7px;padding:8px 14px;font-size:12px;cursor:pointer;">Annuler l\'echange</button>';
   }
 
-  return '<div style="background:var(--bg2);border:1px solid var(--line2);border-radius:10px;padding:14px;margin-bottom:10px;">'
+  var _epfBand=(r.status!=='confirmed'&&r.status!=='cancelled'&&r.status!=='archived')?_epfBandeauHtml(r):''; // [2026-11-29 ECHANGE-PLUS-FAISABLE]
+  return '<div style="background:var(--bg2);border:1px solid '+(_epfBand?'var(--err)':'var(--line2)')+';border-radius:10px;padding:14px;margin-bottom:10px;">'
+    +_epfBand
     +'<div style="display:flex;align-items:center;justify-content:space-between;margin-bottom:8px;">'
     +'<span style="font-size:12px;font-weight:600;">'+(TYPE_LBL[r.type]||r.type)+'</span>'
     +'<span style="font-size:11px;font-weight:700;color:'+statusColor+';">'+(STATUS_LBL[r.status]||r.status)+'</span>'
