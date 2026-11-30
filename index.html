@@ -4937,6 +4937,12 @@ function formatDate(dk){
   const d=new Date(dk+'T12:00:00');
   return d.toLocaleDateString('fr-FR',{day:'numeric',month:'short'});
 }
+// [2026-11-30] Date AVEC l'année (« 5 janv. 2027 ») : le contrôle avant publication porte sur plusieurs mois, parfois sur deux années ;
+// sans l'année on ne sait pas si « 5 janv. » est passé ou à venir.
+function formatDateAn(dk){
+  const d=new Date(dk+'T12:00:00');
+  return d.toLocaleDateString('fr-FR',{day:'numeric',month:'short',year:'numeric'});
+}
 
 function ini(x,allDocs){
   const base=(x.firstname[0]+(x.lastname[0]||'')).toUpperCase();
@@ -7014,13 +7020,13 @@ function controlerPlanning(dkDebut,dkFin){
       const pids=parMed[k], id=day[pids[0]], doc=docs.find(function(x){ return x.id==id; });
       const qui=doc?((doc.firstname||'')+' '+(doc.lastname||'')).trim():('médecin n° '+id);
       const aj=function(code,pid,detail){ out.push({code:code,titre:CTRL_TITRES[code],dk:dk,pid:pid,docId:id,
-        texte:qui+' — '+formatDate(dk)+' ('+nomPoste(pid,dk)+')'+(detail?' : '+detail:'')}); };
+        texte:qui+' — '+formatDateAn(dk)+' ('+nomPoste(pid,dk)+')'+(detail?' : '+detail:'')}); };
       if(!doc){ pids.forEach(function(pid){ aj('inconnu',pid,'fiche introuvable'); }); return; }
       for(let i=0;i<pids.length;i++) for(let j=i+1;j<pids.length;j++)
         if(!_ctrlPaireLegitime(doc,pids[i],pids[j])) aj('double',pids[j],'en même temps que '+nomPoste(pids[i],dk));
       pids.forEach(function(pid){
         const post=getPost(pid);
-        if(!isInContract(doc,dk)) aj('contrat',pid,(doc.contractEnd&&dk>doc.contractEnd)?'contrat terminé le '+formatDate(doc.contractEnd):'contrat commençant le '+formatDate(doc.contractStart));
+        if(!isInContract(doc,dk)) aj('contrat',pid,(doc.contractEnd&&dk>doc.contractEnd)?'contrat terminé le '+formatDateAn(doc.contractEnd):'contrat commençant le '+formatDateAn(doc.contractStart));
         else if(essai(function(){ return gardeFinitHorsContrat(doc,pid,dk); })) aj('contrat',pid,'garde de nuit finissant après la fin du contrat');
         if(!post){ aj('ferme',pid,'poste inconnu'); return; }
         if(essai(function(){ return !postActiveOnDay(post,dk); })) aj('ferme',pid,'');
@@ -7061,7 +7067,7 @@ function _ctrlDemander(nouvelles,dejaVues){
     overlay.style.cssText='position:fixed;inset:0;background:rgba(0,0,0,.72);z-index:10001;display:flex;align-items:center;justify-content:center;padding:16px;';
     overlay.innerHTML='<div style="background:var(--bg1);border:1px solid var(--line2);border-radius:14px;padding:24px 28px;max-width:640px;width:100%;box-shadow:0 20px 60px rgba(0,0,0,.5);max-height:92vh;display:flex;flex-direction:column;">'
       +'<div style="font-size:17px;font-weight:800;margin-bottom:6px;">⚠️ '+nouvelles.length+' anomalie'+(nouvelles.length>1?'s':'')+' de règle avant publication</div>'
-      +'<div style="font-size:12px;color:var(--t3);">Contrôle du planning à partir d\'aujourd\'hui. Rien n\'a été publié. Rien n\'est corrigé automatiquement : à vous de décider.</div>'
+      +'<div style="font-size:12px;color:var(--t3);">Contrôle des jours à venir seulement'+(window._ctrlDernier&&window._ctrlDernier.debut?' : du '+formatDateAn(window._ctrlDernier.debut)+' au '+formatDateAn(window._ctrlDernier.fin):' (à partir d\'aujourd\'hui)')+'. Rien n\'a été publié. Rien n\'est corrigé automatiquement : à vous de décider.</div>'
       +'<div style="overflow:auto;margin-top:6px;flex:1;min-height:60px;">'+html+'</div>'
       +(dejaVues?'<div style="font-size:12px;color:var(--t3);margin-top:10px;">'+dejaVues+' autre(s) anomalie(s) déjà acceptée(s) lors d\'une publication précédente ne sont pas réaffichées (elles restent dans l\'onglet Alertes).</div>':'')
       +'<div style="display:flex;gap:10px;margin-top:18px;justify-content:flex-end;flex-wrap:wrap;">'
