@@ -6995,8 +6995,9 @@ const CTRL_AVANT_PUBLICATION_ON=true;
 const CTRL_TITRES={inconnu:'Médecin inconnu',absence:'Posté pendant une absence ou une indisponibilité',contrat:'Hors contrat',nonAutorise:'Poste non autorisé dans la fiche',
   ferme:'Poste fermé ce jour-là',interdit:'Poste interdit par une règle de fiche',refuse:'Poste refusé dans les desiderata',
   jourIndispo:'Jour indisponible non respecté',double:'Double affectation',repos:'Repos non respecté'};
-function _ctrlPaireLegitime(doc,p1,p2){
+function _ctrlPaireLegitime(doc,p1,p2,dk){
   if(LEGIT_COMBO_PAIRS.has(p1+','+p2)||LEGIT_COMBO_PAIRS.has(p2+','+p1)) return true;
+  if(enchainementJourNuit(dk,p1,p2)) return true; // [2026-12-01 ECHANGE-ENCHAINEMENT] jour → nuit accepté par échange
   try{ return docGetRules(doc,'linked_post').some(function(r){ return (r.triggerPost===p1&&r.linkedPost===p2)||(r.triggerPost===p2&&r.linkedPost===p1); }); }
   catch(e){ return false; }
 }
@@ -7023,7 +7024,7 @@ function controlerPlanning(dkDebut,dkFin){
         texte:qui+' — '+formatDateAn(dk)+' ('+nomPoste(pid,dk)+')'+(detail?' : '+detail:'')}); };
       if(!doc){ pids.forEach(function(pid){ aj('inconnu',pid,'fiche introuvable'); }); return; }
       for(let i=0;i<pids.length;i++) for(let j=i+1;j<pids.length;j++)
-        if(!_ctrlPaireLegitime(doc,pids[i],pids[j])) aj('double',pids[j],'en même temps que '+nomPoste(pids[i],dk));
+        if(!_ctrlPaireLegitime(doc,pids[i],pids[j],dk)) aj('double',pids[j],'en même temps que '+nomPoste(pids[i],dk));
       pids.forEach(function(pid){
         const post=getPost(pid);
         if(!isInContract(doc,dk)) aj('contrat',pid,(doc.contractEnd&&dk>doc.contractEnd)?'contrat terminé le '+formatDateAn(doc.contractEnd):'contrat commençant le '+formatDateAn(doc.contractStart));
@@ -7110,7 +7111,8 @@ function getAllConflicts(){
     // [2026-11-22 LOT6-PAIRES] Liste commune du moteur et du contrôle avant publication (LEGIT_COMBO_PAIRS, gestionnaire_js/paires.js).
     // Avant : une copie à part, sans les doublures (doub-coord / doub-smur + smur-n) → « Double affectation » affichée à tort.
     function isChainedPair(pid1,pid2){
-      return LEGIT_COMBO_PAIRS.has(pid1+','+pid2)||LEGIT_COMBO_PAIRS.has(pid2+','+pid1);
+      return LEGIT_COMBO_PAIRS.has(pid1+','+pid2)||LEGIT_COMBO_PAIRS.has(pid2+','+pid1)
+        ||!!enchainementJourNuit(dk,pid1,pid2); // [2026-12-01 ECHANGE-ENCHAINEMENT] jour → nuit accepté par échange
     }
     function isLegitDoublePair(docId, pid1, pid2){
       if(_jlxModeFiches()&&window.JLX_MOTEUR_GENERIQUE){ // [2026-10-27 lot 6]
@@ -12126,6 +12128,31 @@ const DOUBLE_BOOKING_KEEP_PRIORITY=['coord-n','satmu-n','smur-n','coord','a','b'
   'we-coord','we-satmu','we-smur-sat','we-smur-sun','we-doublure',
   'admin','circuit','smur-j','satmu-j','pm16','pm14','doub-coord','doub-smur',
   'c','d','u3-1','u3-2','u3-3','u3-4','u3-5'];
+
+// [2026-12-01 ECHANGE-ENCHAINEMENT] Enchaînements jour → nuit acceptés pour un ÉCHANGE (décision de G. Sorce, 01/12/2026, cas réel :
+// reprise de la COORD du 15/01 par un médecin qui a déjà la COORD-N ce soir-là ; l'échange était bloqué « Appliquer indisponible »).
+//   COORD puis COORD-N ; un poste de jour puis SMUR-N ; un poste de jour puis SATMU-N : le même jour, sans chevauchement d'horaires.
+// Le moteur n'utilise pas cette liste (il garde LEGIT_COMBO_PAIRS) : elle sert à l'analyse des échanges et aux contrôles du planning
+// (onglet Alertes, contrôle avant publication), pour qu'un échange accepté ne soit pas ensuite signalé comme « double affectation ».
+// L'heure qui sépare les deux postes (B 9-18 h puis SMUR-N 19 h) est déjà comptée par chainGapHours (règle HEURE_ENCHAINEE).
+const ECHANGE_NUITS_ENCHAINABLES={'coord-n':['coord'],'smur-n':null,'satmu-n':null}; // null = n'importe quel poste de jour
+/** { jour, nuit, ecartMin } si p1 et p2 forment, le jour dk, un enchaînement jour → nuit accepté pour un échange ; sinon null. */
+function enchainementJourNuit(dk,p1,p2){
+  if(!p1||!p2||p1===p2) return null;
+  const nuit=Object.prototype.hasOwnProperty.call(ECHANGE_NUITS_ENCHAINABLES,p1)?p1:Object.prototype.hasOwnProperty.call(ECHANGE_NUITS_ENCHAINABLES,p2)?p2:null;
+  if(!nuit) return null;
+  const jour=nuit===p1?p2:p1;
+  if(Object.prototype.hasOwnProperty.call(ECHANGE_NUITS_ENCHAINABLES,jour)) return null;     // deux nuits : jamais
+  const permis=ECHANGE_NUITS_ENCHAINABLES[nuit];
+  if(permis&&permis.indexOf(jour)<0) return null;
+  const J=getPost(jour), N=getPost(nuit);
+  if(!J||!N) return null;
+  const min=t=>{ const a=String(t||'').split(':').map(Number); return (a[0]||0)*60+(a[1]||0); };
+  const sJ=min(postStartFor(J,dk)), eJ=min(postEndFor(J,dk)), sN=min(postStartFor(N,dk));
+  if(J.overnight||eJ<=sJ) return null;                                                      // poste de jour seulement (pas un 16-00)
+  if(eJ>sN) return null;                                                                    // chevauchement
+  return {jour:jour,nuit:nuit,ecartMin:sN-eJ};
+}
 /* @@JLX-FIN gestionnaire_js/paires.js */
 /* @@JLX-DEBUT gestionnaire_js/moteur_passes.js — NE PAS MODIFIER ICI : modifier ce fichier puis lancer « node outils/assembler.js » (lot 6 de l'audit) */
 // [DEBUG 2026-07-18h] Traceur de double-affectations : appelé après chaque passe
@@ -24531,7 +24558,8 @@ function analyseSwap(r){
     var isMoved=function(d,q){ return !!moved[d+'|'+q+'|'+who.lid]; };
     Object.keys(days).sort().forEach(function(d){
       var l=mine(d);
-      if(l.length>=2&&l.some(function(q){ return isMoved(d,q); })) warnings.push('⚠️ '+who.name+' aura '+l.length+' postes le '+formatDate(d)+' : '+l.map(_exPn).join(' + ')+'.');
+      if(l.length===2&&l.some(function(q){ return isMoved(d,q); })&&_exPaireEnchainee(d,l[0],l[1])) infos.push('✅ Enchaînement autorisé pour '+who.name+' le '+formatDate(d)+' : '+l.map(_exPn).join(' + ')+'.'); // [2026-12-01 ECHANGE-ENCHAINEMENT]
+      else if(l.length>=2&&l.some(function(q){ return isMoved(d,q); })) warnings.push('⚠️ '+who.name+' aura '+l.length+' postes le '+formatDate(d)+' : '+l.map(_exPn).join(' + ')+'.');
       var nd=_exAddD(d,1); if(!sim[nd]) return;
       l.forEach(function(q){
         if(!_exOvernight(getPost(q))) return;
@@ -24545,6 +24573,22 @@ function analyseSwap(r){
   return {issues,warnings,infos};
 }
 function _exAnalyse(r){ return (r&&r.type==='swap')?analyseSwap(r):analyseExchange(_exNorm(r)); }
+// [2026-12-01 ECHANGE-ENCHAINEMENT] Celui qui reçoit pid le jour dk y tient déjà UN poste : les deux forment-ils un enchaînement accepté ?
+// (règle enchainementJourNuit, zone paires.js, ou paire déjà tolérée par le moteur, LEGIT_COMBO_PAIRS). Rend {jour,nuit,ecartMin} ou null.
+function _exEnchaine(dk,day,lid,pid){
+  if(lid==null||!pid) return null;
+  var mes=Object.keys(day||{}).filter(function(p){ return p!==pid&&day[p]==lid; });
+  if(mes.length!==1) return null;
+  return _exPaireEnchainee(dk,mes[0],pid);
+}
+function _exPaireEnchainee(dk,p1,p2){
+  var e=enchainementJourNuit(dk,p1,p2); if(e) return e;
+  if(!(LEGIT_COMBO_PAIRS.has(p1+','+p2)||LEGIT_COMBO_PAIRS.has(p2+','+p1))) return null;
+  var A=getPost(p1), B=getPost(p2); if(!A||!B) return null;
+  var n=_exOvernight(A)?p1:p2, j=n===p1?p2:p1;
+  var m=function(t){ var a=String(t||'').split(':').map(Number); return (a[0]||0)*60+(a[1]||0); };
+  return {jour:j,nuit:n,ecartMin:Math.max(0,m(postStartFor(getPost(n),dk))-m(postEndFor(getPost(j),dk)))};
+}
 function _exSwapCounterTxt(r){
   return [r.counter_post,r.counter_post2].filter(Boolean).map(_exPn).join(' + ')+' — '+(r.counter_date?formatDate(r.counter_date):'?')+' (cédé par '+_exTitName(r)+')';
 }
@@ -26126,7 +26170,20 @@ function analyseExchange(r){
       if(e[1]==accLocalId) accCurrentPost=e[0];
     });
   }
-  if(accCurrentPost){
+  // [2026-12-01 ECHANGE-ENCHAINEMENT] Décision de G. Sorce : COORD puis COORD-N, un poste de jour puis SMUR-N, un poste de jour
+  // puis SATMU-N (le même jour, sans chevauchement) s'acceptent : application directe, sans passer par un switch.
+  var enchaine=(accCurrentPost&&!r.proposer_post2)?_exEnchaine(dk,dayShifts,accLocalId,r.proposer_post):null;
+  if(enchaine){
+    var _gap=enchaine.ecartMin>0&&enchaine.ecartMin<=60;
+    infos.push('✅ Enchaînement autorisé : '+accName+' fera <b>'+_exPn(enchaine.jour)+'</b> puis <b>'+_exPn(enchaine.nuit)+'</b> le même jour.'
+      +(_gap?' L\'heure entre les deux ('+postEndFor(getPost(enchaine.jour),dk)+'–'+postStartFor(getPost(enchaine.nuit),dk)+') sera comptée dans ses heures (présent sur place).':''));
+    // Nuit déjà tenue par celui qui reçoit le poste de jour : poste attribué le lendemain ?
+    if(enchaine.nuit!==r.proposer_post){
+      var _lend=_exAddD(dk,1), _lendP=Object.keys(shifts[_lend]||{}).filter(function(p){ return (shifts[_lend]||{})[p]==accLocalId; });
+      if(_lendP.length) warnings.push('⚠️ '+accName+' est aussi planifié le lendemain ('+formatDate(_lend)+' : <b>'+_lendP.map(_exPn).join(' + ')+'</b>) après sa garde de nuit : repos à vérifier.');
+    }
+  }
+  if(accCurrentPost&&!enchaine){
     var accPostObj=posts.find(function(p){return p.id===accCurrentPost;});
     var accPostName=accPostObj?(accPostObj.full||accPostObj.name):accCurrentPost;
     if(r.proposer_post2){
@@ -26190,7 +26247,7 @@ function analyseExchange(r){
   }
   var accOvernightPost=accDayPosts.map(function(pid){return posts.find(function(p){return p.id===pid;});})
     .filter(Boolean).find(function(po){return po.overnight||po.repos||(po.end&&po.start&&po.end<po.start);});
-  if(accOvernightPost&&propLocalId!==null){
+  if(accOvernightPost&&propLocalId!==null&&!enchaine){ // [2026-12-01 ECHANGE-ENCHAINEMENT] pas de switch : la nuit reste à l'accepteur
     // Fin du poste overnight = lendemain à l'heure de fin
     var endH=parseInt((accOvernightPost.end||'08:00').split(':')[0]);
     var endM=parseInt((accOvernightPost.end||'08:00').split(':')[1]||0);
@@ -26245,7 +26302,7 @@ function analyseExchange(r){
   }
 
   if(!issues.length&&!warnings.length) infos.push('✅ Échange faisable — aucun problème détecté.');
-  return {issues,warnings,infos,accCurrentPost,propIsScheduled,j1SwitchFeasible,j1AccPostsForSwitch:_j1AccPosts};
+  return {issues,warnings,infos,accCurrentPost:enchaine?null:accCurrentPost,enchaine:enchaine,propIsScheduled,j1SwitchFeasible,j1AccPostsForSwitch:_j1AccPosts};
 }
 
 function toggleExchArchived(){
