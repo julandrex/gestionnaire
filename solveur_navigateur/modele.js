@@ -18,7 +18,10 @@
     chaine: 30, toujours: 30, demi: 250, stabilite: 1, heure: 2, doubSoft: 5, equite: 1, smurnA: 500,
     /* [02/12] plafond d'écart des PH : chaque PH reste à ±ecartPH (fraction de sa cible, ex. 0,10 = 10 points) de la moyenne des PH du planning de départ ;
        au-delà, chaque heure d'écart coûte plafondPH (pénalité, pas contrainte dure : un cas impossible ne bloque jamais). ecartPH: null = désactivé. */
-    ecartPH: 0.10, plafondPH: 8 };
+    ecartPH: 0.10, plafondPH: 8,
+    /* [2026-12-02 TRIPLE-ZERO] postes servis par grade : coût d'une case par rang en dessous du premier (2x TARD : généraliste 300, assistant 600)
+       et coût de l'écart de charge du trimestre entre premiers rangs (par case d'écart pour un temps plein). */
+    rangGrade: 300, equilibreGrade: 60 };
   const dayN = dk => Math.round(new Date(dk + 'T12:00:00Z').getTime() / 864e5);
   const isoWeek = dk => { const d = new Date(dk + 'T12:00:00Z'); const t = new Date(Date.UTC(d.getUTCFullYear(), d.getUTCMonth(), d.getUTCDate())); const n = (t.getUTCDay() + 6) % 7; t.setUTCDate(t.getUTCDate() - n + 3); return t.getUTCFullYear() * 100 + Math.ceil(((t - new Date(Date.UTC(t.getUTCFullYear(), 0, 1))) / 864e5 + 1) / 7); };
   const nxt = (dk, k) => { const t = new Date(dk + 'T12:00:00Z'); t.setUTCDate(t.getUTCDate() + k); return t.toISOString().slice(0, 10); };
@@ -158,6 +161,29 @@
       Object.values(gr).forEach(g => { if (g.length < 2) return; const tot = g.reduce((a, d) => a + (eligCount[d + '|' + p] || 0), 0); const tousG = xv.filter(v => v.c.pid === p && g.includes(v.d));
         g.forEach(d => { const r = (eligCount[d + '|' + p] || 0) / tot; const own = xv.filter(v => v.c.pid === p && v.d === d); const pp = 'p' + nc, mm = 'm' + nc;
           C(own.map(v => (1 - r).toFixed(4) + ' ' + v.n).concat(tousG.filter(v => v.d !== d).map(v => '- ' + r.toFixed(4) + ' ' + v.n)).join(' + ').split('+ - ').join('- ') + ' - ' + pp + ' + ' + mm, '= 0'); gen.push(pp, mm); addObj(pp, W.equite); addObj(mm, W.equite); }); }); });
+    // [2026-12-02 TRIPLE-ZERO] Postes servis par grade (E.gradesPostes, fabriqué par solveurExtraire depuis POSTE_GRADES du gestionnaire).
+    // Décisions du Dr Sorce (02/12/2026) : GU3.0 WE réservé aux triple zéro ; 2x TARD : triple zéro, puis généralistes, puis assistants ;
+    // équilibre entre triple zéro par trimestre, poste par poste. Demande du même jour : « applique les règles au solveur ».
+    //  - RANG : chaque case donnée à un médecin du rang r coûte r × W.rangGrade (un rang inférieur n'est pris que si le meilleur rang
+    //    ne peut pas l'être ou coûterait plus ailleurs) ; un médecin sans rang (grade sans droit) ne peut pas tenir le poste ;
+    //  - ÉQUILIBRE : pour chaque trimestre, charge d = (cases déjà tenues + cases données) ÷ part attendue ; on pénalise l'écart entre la
+    //    plus forte et la plus faible charge du premier rang (W.equilibreGrade par unité). Variables continues : pas de tolérance du départ
+    //    à prévoir, la contrainte est toujours satisfaisable.
+    (E.gradesPostes || []).forEach((g, gi) => {
+      xv.forEach(v => { if (v.c.pid !== g.pid) return; const r = (g.rang || {})[v.d];
+        if (r == null || r < 0) C(v.n, '<= 0'); else if (r > 0) addObj(v.n, r * W.rangGrade); });
+      if (!g.equilibre || !(W.equilibreGrade > 0)) return;
+      (g.trims || []).forEach((t, ti) => {
+        const ids = Object.keys(t.poids || {}).map(Number).filter(d => t.poids[d] > 0); if (ids.length < 2) return;
+        const casesT = new Set(t.cases || []), mx = 'gmx' + gi + '_' + ti, mn = 'gmn' + gi + '_' + ti;
+        ids.forEach(d => { const w = t.poids[d], f = (t.fixe || {})[d] || 0;
+          const vs = (parDoc[d] || []).filter(v => v.c.pid === g.pid && casesT.has(v.ci));
+          const expr = vs.map(v => (1 / w).toFixed(4) + ' ' + v.n).join(' + '), rhs = Math.round(-f / w * 10000) / 10000;
+          if (vs.length) { C(expr + ' - ' + mx, '<= ' + rhs); C(expr + ' - ' + mn, '>= ' + rhs); }
+          else { C(mx, '>= ' + (-rhs)); C(mn, '<= ' + (-rhs)); } });
+        gen.push(mx, mn); addObj(mx, W.equilibreGrade); addObj(mn, -W.equilibreGrade);
+      });
+    });
     // [17/11] TOLÉRANCE DU DÉPART : une contrainte stricte qui ne porte que sur des affectations (x) et des trous (t), et que le planning
     // de départ (celui du moteur) enfreint, est assouplie au niveau atteint par ce planning — jamais au-delà. Le départ reste donc
     // toujours faisable et le solveur ne peut pas faire pire que le moteur sur ces règles (ex. 14-22 et WE-E à moins de 72 h).
@@ -327,7 +353,7 @@
         if (fixV.has(j - 7)) { const z = aux(W.vendConsec, false); C(somme(pv[j]) + ' - ' + z, '<= 0'); } }); });
     // 7. 14-22 et 16-00
     Object.entries(parDoc).forEach(([dS, vs]) => { const d = +dS; const pm = vs.filter(v => v.c.pid === 'pm14');
-      if (/Généraliste/.test(role(d))) { const sw = {}; pm.forEach(v => (sw[isoWeek(v.c.dk)] = sw[isoWeek(v.c.dk)] || []).push(v)); Object.values(sw).forEach(x => { if (x.length > 1) C(somme(x), '<= 1'); }); }
+      if (/Généraliste|^triple z[ée]ro$/i.test(role(d).trim())) /* [2026-12-02 TRIPLE-ZERO] mêmes règles que les généralistes */ { const sw = {}; pm.forEach(v => (sw[isoWeek(v.c.dk)] = sw[isoWeek(v.c.dk)] || []).push(v)); Object.values(sw).forEach(x => { if (x.length > 1) C(somme(x), '<= 1'); }); }
       if (estAsst(d)) M.forEach(m => { const x = pm.filter(v => v.c.m === m); if (x.length > 1) C(somme(x), '<= 1'); });
       const cap16 = nomDe(d) === 'BIÉMAR' ? 1 : 3; M.forEach(m => { const x = vs.filter(v => v.c.pid === 'pm16' && v.c.m === m); const f = E.autour.filter(a => a.doc === d && a.pid === 'pm16' && mi(a.dk) === m).length; if (x.length > cap16 - f) C(somme(x), '<= ' + Math.max(0, cap16 - f)); }); });
     // 8. enchaînements interdits

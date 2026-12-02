@@ -2096,7 +2096,7 @@ const CLIENT_CONFIG = {
   assistantRoles: ['Assistant Urgences', 'Assistant SMUR ok'],
 
   /* ── 4. GRADES SANS QUOTA DE GARDES ─────────────────────────────────  */
-  noGardeRoles: ['Médecin Généraliste'],
+  noGardeRoles: ['Médecin Généraliste','Triple zéro'], // [2026-12-02 TRIPLE-ZERO] mêmes règles que les généralistes
 
   /* ── 5. IDs DES POSTES COMPTABILISÉS COMME GARDES ────────────────────
      Utilisé pour les stats, le calcul de quota et la règle de repos.    */
@@ -2606,6 +2606,34 @@ function buildGroupsWithTest(){
 
 const isAssistantRole = r => CLIENT_CONFIG.assistantRoles.includes(r);
 const isGardeRole = r => !CLIENT_CONFIG.noGardeRoles.includes(r);
+
+// ── [2026-12-02 TRIPLE-ZERO] Grade « Triple zéro » et postes réservés ou ordonnés par grade ─────────────────────────────────
+// Demande du Dr Sorce (02/12/2026) : Beca, Dabbour, Duran et Saulmont (généralistes jusque-là) ont le grade « Triple zéro ».
+// Décision du même jour : ils gardent TOUTES les règles des généralistes (pm14, WE-E, U3, plafonds…) : isMGRole() vaut vrai
+// pour les deux grades et remplace partout l'ancien test « role === 'Médecin Généraliste' ».
+function _gradeNorm(s){ return String(s||'').normalize('NFD').replace(/[̀-ͯ]/g,'').replace(/\s+/g,' ').trim().toLowerCase(); }
+function isTripleZeroRole(r){ return _gradeNorm(r)==='triple zero'; }
+function isMGRole(r){ return r==='Médecin Généraliste'||isTripleZeroRole(r); }
+// Postes servis par grade, dans l'ordre : rangs[0] d'abord, rangs[1] seulement si personne du rang 0 ne peut le prendre, etc.
+// Un grade absent de la liste n'y est jamais placé, même si le poste est coché sur sa fiche. equilibre : le poste est réparti
+// à parts égales entre les médecins du rang 0, par trimestre (gradePosteBalanceSanitize). Décisions du Dr Sorce (02/12/2026) :
+//  - GU3.0 WE (samedi 21 h → dimanche 9 h) : réservé aux triple zéro ;
+//  - 2x TARD (vendredi 14 h – 22 h) : triple zéro, puis généralistes, puis assistants en tout dernier recours ;
+//  - équilibre entre les triple zéro par trimestre, poste par poste (au plus 1 d'écart).
+const POSTE_GRADES={
+  'gu3.0-we-1796209760165':{ rangs:[['Triple zéro']], equilibre:true },
+  '2x-14-22-1796215894886':{ rangs:[['Triple zéro'],['Médecin Généraliste'],['Assistant Urgences','Assistant SMUR ok']], equilibre:true },
+};
+// Rang du médecin pour ce poste : 0, 1, 2… ; -1 = son grade n'y a pas droit ; 0 pour un poste sans règle de grade.
+function posteGradeRang(doc,pid){
+  const R=POSTE_GRADES[pid]; if(!R) return 0;
+  const g=_gradeNorm(doc&&doc.role);
+  return R.rangs.findIndex(function(rg){ return rg.some(function(x){ return _gradeNorm(x)===g; }); });
+}
+function posteGradeOk(doc,pid){ return posteGradeRang(doc,pid)>=0; }
+// Le médecin peut-il tenir ce poste : coché sur sa fiche ET son grade y a droit. Utilisé par le moteur, le contrôle avant
+// publication, les échanges et les desiderata à la place de « allowedPosts.includes(pid) » (la fiche n'est pas modifiée).
+function peutPoste(doc,pid){ return !!doc&&(doc.allowedPosts||[]).includes(pid)&&posteGradeOk(doc,pid); }
 
 /* ── LocalStorage persistence ── */
 
@@ -4972,7 +5000,7 @@ function pdfLabel(doc){
     // Assistants : afficher le nom de famille (max 6 caractères)
     return doc.lastname.substring(0,6).toUpperCase();
   }
-  if(doc.role==='Médecin Généraliste'){
+  if(isMGRole(doc.role)){
     const full=(doc.lastname+' '+doc.firstname).trim();
     const n=full.replace(/[^0-9]/g,'');
     if(n) return 'G'+n;
@@ -5041,7 +5069,7 @@ function isAvail(docId, dk, pid){
   const post=getPost(pid);
   if(!post) return false;
   if(!postActiveOnDay(post,dk)) return false;
-  if(!doc.allowedPosts.includes(pid)) return false;
+  if(!peutPoste(doc,pid)) return false;
   if(gardeFinitHorsContrat(doc,pid,dk)) return false; // [2026-11-15 GARDE-DERNIER-JOUR-CONTRAT]
   if(indispos.some(i=>i.docId===docId&&dk>=i.start&&dk<=i.end&&i.type!=='pref'&&i.type!=='unavail_post')) return false;
   if(indispos.some(i=>i.docId===docId&&i.type==='unavail_post'&&dk>=i.start&&dk<=i.end&&prefMatchesPost(i.posteId,pid))) return false;
@@ -5161,7 +5189,7 @@ function init(){
         const excl = CLIENT_CONFIG.rolePostsExclude[d.role];
         if(excl) allowed = allowed.filter(id => !excl.includes(id));
         if(CLIENT_CONFIG.assistantRoles.includes(d.role)) allowed = [...(rolePostsMap[d.role]||[])];
-        if(d.role==='Médecin Généraliste') allowed = [...(rolePostsMap[d.role]||[])];
+        if(isMGRole(d.role)) allowed = [...(rolePostsMap[d.role]||[])];
         const newDoc={id:nextDocId++,firstname:d.fn,lastname:d.ln,role:d.role,targetHours:d.tgt,
           allowedPosts:allowed,unavailDow:[],color:colors2[i%colors2.length],
           specialCase:d.specialCase||false,biemar:d.biemar||false,adminDoc:d.adminDoc||false,constraints:[],
@@ -6131,7 +6159,7 @@ function renderStatPost(){
       for(const [pid,docId] of dayEntries(dk)){
         if(!docId) continue;
         const doc2=docs.find(x=>x.id===docId);
-        if(doc2&&doc2.role==='Médecin Généraliste'){
+        if(doc2&&isMGRole(doc2.role)){
           const p=getPost(pid);
           if(p&&counts[docId]) counts[docId]['H.Gén']=(counts[docId]['H.Gén']||0)+shareHours(dk,pid,docId);
         }
@@ -6408,6 +6436,18 @@ function renderReglesGlobales(){
       {icon:'✅',label:'Postes autorisés : pm14 (14h–22h) et WE-E uniquement'},
       {icon:'📅',label:'Max 1 pm14 / semaine · aucune autre garde'},
     ]},
+    // [2026-12-02 TRIPLE-ZERO] Décisions du Dr Sorce du 02/12/2026 (voir POSTE_GRADES et gradePosteBalanceSanitize)
+    {title:'0️⃣ Triple zéro',color:'#60a5fa',rules:(function(){
+      const nomP=(pid,def)=>escHtml((getPost(pid)||{}).name||def);
+      const qui=docs.filter(d=>d.active!==false&&isTripleZeroRole(d.role)).map(d=>escHtml(d.lastname)).sort().join(', ');
+      return [
+        {icon:'🩺',label:'Mêmes règles que les médecins généralistes (pm14, WE-E, U3, plafonds…)',detail:qui?'Médecins de ce grade : '+qui:'Aucun médecin de ce grade pour l\'instant'},
+        {icon:'🔒',label:nomP('gu3.0-we-1796209760165','GU3.0 WE')+' (samedi 21 h → dimanche 9 h) : réservé aux triple zéro',detail:'Jamais un autre grade, même si le poste est coché sur sa fiche (signalé « poste non autorisé » au contrôle avant publication)'},
+        {icon:'🌆',label:nomP('2x-14-22-1796215894886','2x TARD')+' (vendredi 14 h – 22 h) : triple zéro d\'abord, puis généralistes, assistants en dernier recours',detail:'Un rang n\'est servi que si personne du rang précédent ne peut prendre le poste ce jour-là'},
+        {icon:'⚖️',label:'Équilibre entre les triple zéro, par trimestre et poste par poste : au plus 1 d\'écart',detail:'Pondéré par le temps de travail et la présence sous contrat ; jamais sur une case verrouillée ou issue d\'un desiderata'},
+        {icon:'🧮',label:'« Améliorer avec le solveur » applique les mêmes règles',detail:'Grade sans droit exclu ; un rang inférieur coûte (2x TARD : généraliste 300, assistant 600) ; l\'écart de charge du trimestre entre triple zéro est pénalisé'},
+      ];
+    })()},
     {title:'🤖 Assistant SMUR ok',color:'#60a5fa',rules:[
       {icon:'🌙',label:'Minimum 1 garde SMUR nuit (SMUR-N) par mois'},
       {icon:'🔓',label:'Quota mensuel levé pour SMUR-N si la garde obligatoire n\'est pas faite'},
@@ -7139,7 +7179,7 @@ function controlerPlanning(dkDebut,dkFin){
         if(essai(function(){ return !postActiveOnDay(post,dk); })) aj('ferme',pid,'');
         // [2026-11-18 DEMI-GARDE-WE] la demi-garde de jour d'un poste scindé, ouverte par la règle de fiche « Demi-garde WE de jour »,
         // n'est pas un poste non autorisé (ex. BIÉMAR sur COORD-WE : seule la garde ENTIÈRE lui est fermée)
-        if(!(doc.allowedPosts||[]).includes(pid)&&!essai(function(){ return _demiGardeOuverte(doc,pid,dk); })) aj('nonAutorise',pid,'');
+        if(!peutPoste(doc,pid)&&!essai(function(){ return _demiGardeOuverte(doc,pid,dk); })) aj('nonAutorise',pid,'');
         if(essai(function(){ return hardIndispoBlocks(doc,pid,dk); })){
           const l=indispos.filter(function(i){ return i.docId===doc.id&&dk>=i.start&&dk<=(i.end||i.start)&&i.type!=='pref'&&i.type!=='unavail_post'; });
           if(l.length) aj('absence',pid,l.map(function(i){ return TYPE_LABEL[i.type]||i.type; }).filter(function(x,n,a){ return a.indexOf(x)===n; }).join(', '));
@@ -7291,7 +7331,7 @@ function getAllConflicts(){
   // WE garde check — exclure les généralistes, Garcet Laurence et Biémar Christian
   const gs=computeGardesStats([[cy,cm]]);
   docs.forEach(doc=>{
-    if(doc.role==='Médecin Généraliste') return;
+    if(isMGRole(doc.role)) return;
     if(doc.lastname==='GARCET'&&doc.firstname==='Laurence') return;
     if(doc.biemar) return;
 
@@ -7939,14 +7979,14 @@ function rankCandidatesForPost(list, post, dk, ctx){
       const aMandatory=ctx.mandatoryPm14Dow[a.id]===dowOf(dk);
       const bMandatory=ctx.mandatoryPm14Dow[b.id]===dowOf(dk);
       if(aMandatory!==bMandatory) return aMandatory?-1:1;
-      const aIsMG=a.role==='Médecin Généraliste';
-      const bIsMG=b.role==='Médecin Généraliste';
+      const aIsMG=isMGRole(a.role);
+      const bIsMG=isMGRole(b.role);
       if(aIsMG!==bIsMG) return aIsMG?-1:1;
       if(aIsMG&&bIsMG){
         if(a.pm14Priority!==b.pm14Priority) return a.pm14Priority?-1:1;
       }
     }
-    if(a.role==='Médecin Généraliste'&&b.role==='Médecin Généraliste'){
+    if(isMGRole(a.role)&&isMGRole(b.role)){
       const MG_BAL=['u3-2','u3-3','u3-4','u3-5','pm14','we-e'];
       if(MG_BAL.includes(post.id)){
         const aC=ctx.docMGPostMonth[a.id]||0;
@@ -8083,8 +8123,8 @@ function rankCandidatesForPost(list, post, dk, ctx){
       if(aR!==bR) return aR-bR;
     }
     if(isWeE){
-      const aIsGen=(a.role==='Médecin Généraliste')?0:1;
-      const bIsGen=(b.role==='Médecin Généraliste')?0:1;
+      const aIsGen=(isMGRole(a.role))?0:1;
+      const bIsGen=(isMGRole(b.role))?0:1;
       if(aIsGen!==bIsGen) return aIsGen-bIsGen;
       const aIsRaynal=a.raynalWeEPriority, bIsRaynal=b.raynalWeEPriority;
       if(aIsRaynal!==bIsRaynal){
@@ -8249,17 +8289,17 @@ function rankCandidatesForPost(list, post, dk, ctx){
 
   // ── Post-sort : équilibre MG par poste (pm14, WE-E, U3-2 à U3-5) ──
   if(['we-e','u3-2','u3-3','u3-4','u3-5'].includes(post.id)){
-    const mgBal=arr.filter(d=>d.role==='Médecin Généraliste');
+    const mgBal=arr.filter(d=>isMGRole(d.role));
     if(mgBal.length>=2){
       const leader=mgBal.reduce((best,d)=>(ctx.docMGPostMonth[d.id]||0)<(ctx.docMGPostMonth[best.id]||0)?d:best, mgBal[0]);
       // [2026-10-14] Miroir de generateAlgo : le leader n'échange sa place qu'avec le premier MG déjà classé.
-      const firstMg=arr.find(d=>d.role==='Médecin Généraliste');
+      const firstMg=arr.find(d=>isMGRole(d.role));
       const i1=arr.indexOf(leader), i0=arr.indexOf(firstMg);
       if(firstMg&&i0>=0&&i1>i0){ arr[i0]=leader; arr[i1]=firstMg; }
     }
   }
   if(post.id==='pm14'){
-    const mgPm14=arr.filter(d=>d.pm14Priority&&d.role==='Médecin Généraliste');
+    const mgPm14=arr.filter(d=>d.pm14Priority&&isMGRole(d.role));
     if(mgPm14.length>=2){
       const firstIsMandatory=arr[0]&&ctx.mandatoryPm14Dow[arr[0].id]===dowOf(dk);
       if(!firstIsMandatory){
@@ -8291,7 +8331,7 @@ function pickEligibility(doc,dk,pid,rs){
   const avail=isAvail(doc.id,dk,pid);
   const inRepos=rs.has(doc.id);
   const inCg=indispos.some(i=>i.docId===doc.id&&dk>=i.start&&dk<=i.end&&i.type!=='pref'&&i.type!=='unavail_post');
-  const notAllowed=!doc.allowedPosts.includes(pid);
+  const notAllowed=!peutPoste(doc,pid);
   const unavailDay=isUnavailDow(doc,dk);
   let reason='', reasonCode='';
   const isN16=pid==='n16';
@@ -8515,7 +8555,7 @@ function pourquoiCase(dk,pid){
     Object.keys(sauve).forEach(function(p){ day[p]=sauve[p]; });
     // 2) les autres médecins autorisés : la case seule est vidée
     delete day[pid];
-    docs.forEach(function(D){ if(D.id===id||D.active===false||!(D.allowedPosts||[]).includes(pid)) return;
+    docs.forEach(function(D){ if(D.id===id||D.active===false||!peutPoste(D,pid)) return;
       let m; try{ m=_pqMotif(D,pid,dk); }catch(e){ m='contrôle impossible'; }
       autres.push({doc:D,motif:m}); });
   } finally {
@@ -8794,7 +8834,7 @@ function pickDoc(docId){
     if(cp){
       const rs=computeRepos(dk);
       const biemarNoChain=doc&&docHasNoChain(doc, pid);
-      const canChain=doc&&doc.allowedPosts.includes(post.chain)&&!rs.has(docId)&&!biemarNoChain&&!gardeSpacingBlocks(doc,post.chain,dk);
+      const canChain=doc&&peutPoste(doc,post.chain)&&!rs.has(docId)&&!biemarNoChain&&!gardeSpacingBlocks(doc,post.chain,dk);
       if(canChain){
         // Le médecin assigné assure aussi le poste chaîné
         shifts[dk][post.chain]=docId;
@@ -9115,7 +9155,7 @@ function getHourlyRates(){
     if(role.includes('PH')) defaults[role] = 85;
     else if(role.includes('Assistant')) defaults[role] = 45;
     else if(role.includes('CCA')) defaults[role] = 65;
-    else if(role.includes('Généraliste')) defaults[role] = 55;
+    else if(role.includes('Généraliste')||isTripleZeroRole(role)) defaults[role] = 55; // [2026-12-02 TRIPLE-ZERO]
     else defaults[role] = 60;
   });
   return defaults;
@@ -9553,7 +9593,7 @@ function buildCoverageCard(months){
 function buildGuardsBalanceCard(months,dirGroup){
   const gs=computeGardesStats(months);
   const nM=months.length;
-  const filteredDocs=getDirDocs().filter(d=>d.targetHours>0&&d.role!=='Médecin Généraliste');
+  const filteredDocs=getDirDocs().filter(d=>d.targetHours>0&&!isMGRole(d.role));
   const g=dirGroup||getDirGroups()[_dirGroup];
   if(!filteredDocs.length) return `<div class="dir-card"><div class="dir-card-hdr"><span style="font-size:13px;">⚖️</span><span class="dir-card-title">Équilibre des gardes</span></div><div class="dir-card-body" style="color:var(--t3);font-size:11px;padding:16px;">Aucun quota de garde dans ce groupe.</div></div>`;
 
@@ -9669,7 +9709,7 @@ function buildHoursCard(months,dirGroup){
       target=doc.targetHours*nM*(WEEKS_WORKED_PER_YEAR/12);
     }
     // Médecins Généralistes : payés à l'heure prestée, pas de cible contractuelle
-    if(doc.role==='Médecin Généraliste') target=0;
+    if(isMGRole(doc.role)) target=0;
     const pct=target>0?Math.round(actual/target*100):0;
     const rate=rates[doc.role]||0;
     totA+=actual; totT+=target; totC+=actual*rate; totB+=target*rate;
@@ -10712,7 +10752,7 @@ function holidayQuotaRescue(months){
         if(!postActiveOnDay(p,dk)) return;
         if(day[p.id]) return; // déjà couvert normalement
         const candidates=docs.filter(doc=>
-          doc.allowedPosts.includes(p.id)&&
+          peutPoste(doc,p.id)&&
           isInContract(doc,dk)&&
           !hardIndispoBlocks(doc,p.id,dk)&&
           !repos.has(doc.id)&&
@@ -10878,7 +10918,7 @@ function reposViolationRescue(months){
         const altCandidates=docs.filter(alt=>
           alt.id!==docId&&
           isInContract(alt,dk)&&
-          alt.allowedPosts.includes(pid)&&
+          peutPoste(alt,pid)&&
           !Object.values(day).includes(alt.id)&&
           !hardIndispoBlocks(alt,pid,dk)&&
           !repos.has(alt.id)&&
@@ -11006,7 +11046,7 @@ function rebalanceEquityPass(months){
   function canTakeOver(doc,pid,dk,yHours,preSwapActualTotal){
     const post=getPost(pid);
     if(!post||!postActiveOnDay(post,dk)) return false;
-    if(!doc.allowedPosts.includes(pid)) return false;
+    if(!peutPoste(doc,pid)) return false;
     if(!isInContract(doc,dk)) return false;
     if(doc.specialCase) return false; // quotas particuliers — jamais servis par cette passe
     if(Object.values(shifts[dk]||{}).includes(doc.id)) return false;
@@ -11030,7 +11070,7 @@ function rebalanceEquityPass(months){
     if(SPECIAL_DATES_POSTS.includes(pid)&&specialDateExcludedDocs(dk).has(doc.id)) return false;
     // Plafond annuel dur (MG exemptés, tolérance dédiée pour pm16 — même
     // sémantique qu'underAnnualCap)
-    if(doc.role!=='Médecin Généraliste'){
+    if(!isMGRole(doc.role)){
       const tol=pid==='pm16'?CLIENT_CONFIG.rules.pm16AnnualCapToleranceHours:0;
       const y=+dk.slice(0,4);
       const projected=(yHours[doc.id]||0)+(postHours(post,dk)||0);
@@ -11157,7 +11197,7 @@ function rebalanceEquityPass(months){
     const blockRepos=computeRepos(blockDk);
     const third=docs.filter(alt=>
       alt.id!==doc.id&&
-      alt.allowedPosts.includes(blockPid)&&
+      peutPoste(alt,blockPid)&&
       isInContract(alt,blockDk)&&
       !alt.specialCase&&
       !Object.values(shifts[blockDk]||{}).includes(alt.id)&&
@@ -11235,7 +11275,7 @@ function rebalanceEquityPass(months){
       for(let iter=0;iter<MAX_SWAPS&&_grpSwaps<MAX_SWAPS;iter++){
         const counts=countYear(year,grp.pids);
         const pool=docs.filter(d=>d.targetHours>0&&!d.specialCase&&
-          grp.pids.some(p=>d.allowedPosts.includes(p))&&
+          grp.pids.some(p=>peutPoste(d,p))&&
           (grp.mode!=='ratio'||_grpTarget(grp,d,year)>0));
         if(pool.length<2) break;
         const keyOf=grp.mode==='ratio'
@@ -11331,7 +11371,7 @@ function rebalanceEquityPass(months){
     let yHours=hoursYear(year);
     const overBy=d=>(yHours[d.id]||0)-(annualTarget(d,year)||0);
     for(let iter=0;iter<MAX_SWAPS&&swaps.length<MAX_SWAPS;iter++){
-      const overCap=docs.filter(d=>!d.specialCase&&d.role!=='Médecin Généraliste'&&overBy(d)>0)
+      const overCap=docs.filter(d=>!d.specialCase&&!isMGRole(d.role)&&overBy(d)>0)
         .sort((a,b)=>overBy(b)-overBy(a)); // le plus au-dessus d'abord
       if(!overCap.length) break;
       let moved=false;
@@ -11457,7 +11497,7 @@ function rebalanceEquityPass(months){
       // pairs comparables. (Les généralistes n'ont de toute façon pas de poste commun
       // avec les PH ; le risque réel venait des assistants.)
       const _famOf26=d=>(typeof isAssistantRole==='function'&&isAssistantRole(d.role))?'ass'
-        :(d.role==='Médecin Généraliste'?'mg':'ph');
+        :(isMGRole(d.role)?'mg':'ph');
       const _rat26=x=>(sH[x.id]||0)/Math.max(tgt[x.id]||0,1);
       // [2026-08-06] CRITÈRE D'ÉQUITÉ — 'abs' égalise les HEURES MANQUANTES, 'ratio' les
       // pourcentages (comportement historique). Demande utilisateur du 06/08 : « un temps
@@ -11774,7 +11814,7 @@ function rebalanceEquityPass(months){
           const other=docs.find(z=>_sameDoc(z.id,shifts[dk][gp]));
           if(!other||other.specialCase||other.id===violator.id) continue;
           if(!other.allowedPosts.includes('we-doublure')) continue;
-          if(!violator.allowedPosts.includes(gp)) continue;
+          if(!peutPoste(violator,gp)) continue;
           if(!freeInWin(held,other,dk)) continue;
           if(_isPriorityCell(dk,gp,other.id)||hasPrefForPost(other.id,gp,dk)) continue;
           // Les deux cellules sont libérées avant le test : chacun est encore affecté ce
@@ -11987,7 +12027,7 @@ function rebalanceEquityPass(months){
   function dayPostOk(doc,dayPid,dk){
     const p=getPost(dayPid);
     if(!p||!postActiveOnDay(p,dk)) return false;
-    if(!doc.allowedPosts.includes(dayPid)) return false;
+    if(!peutPoste(doc,dayPid)) return false;
     if(hardIndispoBlocks(doc,dayPid,dk)) return false;
     if(unavailDowBlocks(doc,dayPid,dk)) return false;
     if(constraintsBlock(doc,dayPid,dk)) return false;
@@ -12027,7 +12067,7 @@ function rebalanceEquityPass(months){
       // Médecins avec écart > 2 entre deux types qui leur sont autorisés
       const unbalanced=docs.filter(d=>d.targetHours>0&&!d.specialCase)
         .map(d=>{
-          const allowed=NIGHT_TYPES.filter(np=>d.allowedPosts.includes(np));
+          const allowed=NIGHT_TYPES.filter(np=>peutPoste(d,np));
           if(allowed.length<2) return null;
           let over=allowed[0],under=allowed[0];
           allowed.forEach(np=>{
@@ -12051,7 +12091,7 @@ function rebalanceEquityPass(months){
       // terminaison garantie sous MAX_TYPE_SWAPS). Différence clé avec l'ancien
       // correctif AG (régressif) : seuil RELATIF à `gap`, pas fixe (≤5).
       const postSwapGap=(e,overP,underP)=>{
-        const eAllowed=NIGHT_TYPES.filter(np=>e.allowedPosts.includes(np));
+        const eAllowed=NIGHT_TYPES.filter(np=>peutPoste(e,np));
         if(eAllowed.length<2) return 0;
         const proj={};
         eAllowed.forEach(np=>{ proj[np]=typeCounts[e.id][np]; });
@@ -12071,7 +12111,7 @@ function rebalanceEquityPass(months){
       const sameDayNightOk=(doc,pid,dk)=>{
         const post=getPost(pid);
         if(!post||!postActiveOnDay(post,dk)) return false;
-        if(!doc.allowedPosts.includes(pid)) return false;
+        if(!peutPoste(doc,pid)) return false;
         if(!isInContract(doc,dk)) return false;
         if(hardIndispoBlocks(doc,pid,dk)) return false;
         if(unavailDowBlocks(doc,pid,dk)) return false;
@@ -12086,7 +12126,7 @@ function rebalanceEquityPass(months){
       // dépassement déjà existant). Pour deux nuits de même durée sans poste de jour
       // chaîné, hIn===hOut → toujours OK.
       const annualOkNeutral=(doc,hIn,hOut)=>{
-        if(doc.role==='Médecin Généraliste') return true;
+        if(isMGRole(doc.role)) return true;
         const projected=(yHours[doc.id]||0)-hOut+hIn;
         return projected<=(annualTarget(doc,year)||0) || projected<=(yHours[doc.id]||0);
       };
@@ -12102,7 +12142,7 @@ function rebalanceEquityPass(months){
         // gros écarts et fait REMONTER le max de 4 à 8 — reverté.)
         // Tri conservé : partenaires qui bénéficient le plus de l'échange d'abord.
         const partners=docs.filter(e=>e.id!==d.id&&e.targetHours>0&&!e.specialCase&&
-          e.allowedPosts.includes(over)&&e.allowedPosts.includes(under)&&
+          peutPoste(e,over)&&peutPoste(e,under)&&
           postSwapGap(e,over,under)<=gap)
           .sort((a,b)=>(typeCounts[b.id][under]-typeCounts[b.id][over])-(typeCounts[a.id][under]-typeCounts[a.id][over]));
         if(!partners.length) continue;
@@ -12324,7 +12364,7 @@ function specialCaseQuotaSanitize(months){
   const load={}; docs.forEach(d=>load[d.id]=0);
   Object.values(shifts).forEach(day=>Object.values(day||{}).forEach(id=>{ if(id!=null&&load[id]!==undefined) load[id]++; }));
   const eligible=(alt,pid,dk)=>{ const post=getPost(pid); if(!alt||!post) return false; const day=shifts[dk]||{};
-    return !alt.specialCase && isInContract(alt,dk) && alt.allowedPosts.includes(pid) &&
+    return !alt.specialCase && isInContract(alt,dk) && peutPoste(alt,pid) &&
       !Object.values(day).includes(alt.id) && !computeRepos(dk).has(alt.id) && !hardIndispoBlocks(alt,pid,dk) &&
       !unavailDowBlocks(alt,pid,dk) && !constraintsBlock(alt,pid,dk) && !gardeSpacingBlocks(alt,pid,dk) &&
       !nightOnUnavailBlocks(alt,pid,dk) && !reposConflictsFuture(alt,dk,post) &&
@@ -12377,7 +12417,7 @@ function chainRepairPass(months){
       const xd=docs.find(d=>d.id===X), yd=docs.find(d=>d.id===Y);
       if(!xd||!yd) return;
       // ── cas LÉGITIMES → on ne touche pas ──
-      if(!xd.allowedPosts.includes(np)) return;           // X ne fait pas cette nuit
+      if(!peutPoste(xd,np)) return;           // X ne fait pas cette nuit
       if(typeof docHasNoChain==='function'&&docHasNoChain(xd,dp)) return;
       if(indispos.some(i=>i.docId===X&&dk>=i.start&&dk<=i.end&&i.type!=='pref'&&i.type!=='unavail_post')) return; // X absent le jour
       if(hasPrefForPost(Y,np,dk)||hasPrefForPost(X,dp,dk)) return;                        // desiderata
@@ -12387,7 +12427,7 @@ function chainRepairPass(months){
       if(upY.includes('DEGESVES')&&isWed(dk)) return;                                            // Degesves mercredi
       if(typeof isAssistantRole==='function'&&isAssistantRole(yd.role)) return;                  // assistant sur la nuit
       // ── cas NON DÉSIRÉ → reconstituer la paire sur Y (la nuit prend aussi le jour) ──
-      if(!yd.allowedPosts.includes(dp)) return;           // Y ne peut pas faire le poste de jour → on laisse
+      if(!peutPoste(yd,dp)) return;           // Y ne peut pas faire le poste de jour → on laisse
       if(dp==='b'&&!yd.allowedPosts.includes('smur-n')) return; // règle B réservée aux smur-n
       let ok; try{ ok=isAvail(Y,dk,dp); }catch(e){ ok=false; }
       if(!ok) return;
@@ -12905,11 +12945,162 @@ function n16FridayBalanceSanitize(months,allowedKeys){
   if(done.length) console.log('⚖️ n16FridayBalanceSanitize : '+done.length+' 18-09 du vendredi rééquilibré(s).',done);
   return done;
 }
+// ── [2026-12-02 TRIPLE-ZERO] Postes servis par grade (POSTE_GRADES) : rang respecté et équilibre du premier rang, par TRIMESTRE ────
+// Demande du Dr Sorce (02/12/2026) : GU3.0 WE réservé aux triple zéro ; 2x TARD rempli d'abord par les triple zéro, puis les
+// généralistes, les assistants en dernier recours ; équilibre entre les triple zéro (décision : par trimestre, poste par poste).
+// La boucle de génération applique déjà le rang et l'équilibre à la pose ; cette passe de fin rattrape ce que les passes de secours
+// et l'amélioration progressive ont pu déplacer :
+//   1) RANG : une case tenue par un médecin d'un rang inférieur (ex. un assistant sur 2x TARD) passe à un médecin d'un meilleur rang
+//      pleinement éligible ce jour-là (le moins chargé du trimestre d'abord) ;
+//   2) ÉQUILIBRE : tant qu'un médecin du premier rang dépasse un autre de plus de GRADE_POSTE_GAP (charge = cases du trimestre ÷
+//      part attendue : temps de travail ÷ 40 × part des jours du poste passés sous contrat, comme les 18-09), une de ses cases passe
+//      au moins chargé.
+// Chaque fois : éligibilité complète du receveur (_adelineStrictOk : repos, contrat, absences, plafonds…), directement s'il est libre,
+// sinon en cédant au cédant son poste de jour (_dayPostSwap). Jamais une case verrouillée, issue d'un desiderata, prioritaire ou
+// scindée ; seulement dans le périmètre généré (jours à venir). Sans possibilité, rien n'est changé (règle molle). Chaque
+// déplacement est écrit dans le journal des écarts (type « grade-poste-rang » ou « grade-poste-equilibre »).
+// Retour arrière : GRADE_POSTE_BALANCE_ON=false (le rang et l'exclusion des grades sans droit restent appliqués).
+const GRADE_POSTE_BALANCE_ON=true;
+const GRADE_POSTE_GAP=1;
+function gradePosteJoursTrim(pid,y,q0){
+  const p=getPost(pid), out=[]; if(!p) return out;
+  for(let m=q0;m<q0+3;m++){ const d2=dim(y,m); for(let d=1;d<=d2;d++){ const k=dkey(y,m,d); if(postActiveOnDay(p,k)) out.push(k); } }
+  return out;
+}
+// Part attendue d'un médecin : temps de travail (÷ 40, comme les 18-09) × part des jours du poste où il PEUT le tenir : sous contrat, et
+// ni indisponible ce jour de la semaine ni interdit par sa fiche (ex. Dabbour, indisponible tous les vendredis : aucune part de 2x TARD).
+function gradePostePoids(doc,pid,jours){
+  if(!doc||!jours||!jours.length) return 0;
+  let n=0; jours.forEach(k=>{ try{ if(isInContract(doc,k)&&!unavailDowBlocks(doc,pid,k)&&!constraintsBlock(doc,pid,k)) n++; }catch(e){} });
+  return (Math.max(8,+doc.targetHours||40)/40)*(n/jours.length);
+}
+function gradePosteCompte(docId,pid,jours){ let n=0; jours.forEach(k=>{ if((shifts[k]||{})[pid]===docId) n++; }); return n; }
+function _gradePostePool(pid,rang,jours){
+  return docs.filter(d=>d.active!==false&&!d.specialCase&&peutPoste(d,pid)&&posteGradeRang(d,pid)===rang
+    &&!/^TEST$/i.test(d.lastname||'')&&gradePostePoids(d,pid,jours)>0);
+}
+// Le receveur R prend la case (k, pid) de X : directement s'il est libre, sinon en cédant à X son poste de jour (_dayPostSwap).
+// Renvoie le poste de jour cédé, '' si R était libre, null si impossible (shifts alors inchangé).
+function _gradePosteTake(k,pid,X,R){
+  const day=shifts[k]; if(!day||day[pid]!==X.id) return null;
+  delete day[pid];
+  let ok=false; try{ ok=_adelineStrictOk(R,pid,k); }catch(e){ ok=false; }
+  day[pid]=X.id;
+  if(ok){ day[pid]=R.id; return ''; }
+  const sw=_dayPostSwap(k,[pid],X,R);
+  if(sw){ day[sw]=X.id; day[pid]=R.id; return sw; }
+  const sw2=_gradePosteEchange(k,pid,X,R);
+  if(sw2){ day[sw2]=X.id; day[pid]=R.id; return sw2; }
+  return _gradePosteEchangeVoisin(k,pid,X,R);
+}
+// R est bloqué ce jour-là par un poste qu'il tient la veille, le lendemain ou le surlendemain (repos après un 14-22 du vendredi,
+// poste de week-end après un 2x TARD…) : X reprend ce poste voisin q et R prend pid. Constaté au banc (02/12/2026) : un triple zéro
+// prioritaire au pm14 le tient chaque vendredi, son repos du samedi lui interdisait tout GU3.0 WE. Éligibilité complète des deux
+// côtés (plafonds du 14-22 pour X si q est un pm14) ; jamais un poste verrouillé, issu d'un desiderata, de nuit ou chaîné.
+// Applique l'échange et renvoie « q@jour » si fait ; sinon null, shifts inchangé.
+function _gradePosteEchangeVoisin(k,pid,X,R){
+  const day=shifts[k]; if(!day||day[pid]!==X.id) return null;
+  for(const off of [-1,1,2]){
+    const k2=_adjShiftDk(k,off), d2=shifts[k2]; if(!d2) continue;
+    const mine=Object.entries(d2).filter(([p,v])=>v===R.id).map(([p])=>p);
+    if(mine.length!==1) continue;
+    const q=mine[0], Q=getPost(q);
+    if(!Q||Q.overnight||Q.chain||['coord','a','b','admin'].includes(q)||_adelineProtected(k2,q,R.id)) continue;
+    if(Object.values(d2).includes(X.id)) continue; // X a déjà un poste ce jour-là
+    delete day[pid]; delete d2[q];
+    let ok=false;
+    try{ d2[q]=X.id; ok=_adelineStrictOk(R,pid,k); delete d2[q];
+         if(ok){ day[pid]=R.id; ok=_adelineStrictOk(X,q,k2)&&(q!=='pm14'||pm14CapsOk(X,k2)); delete day[pid]; } }
+    catch(e){ ok=false; }
+    if(ok){ day[pid]=R.id; d2[q]=X.id; return q+'@'+k2; }
+    day[pid]=X.id; d2[q]=R.id;
+  }
+  return null;
+}
+// Échange de deux postes du même jour que _dayPostSwap ne couvre pas, en pratique le pm14 (14 h – 22 h, même horaire que 2x TARD) :
+// un triple zéro prioritaire au pm14 le tient chaque vendredi et n'aurait jamais de 2x TARD (constaté au banc, 02/12/2026).
+// R tient un seul poste ce jour-là, hors garde de nuit et chaînage ; R prend pid, X prend ce poste. Éligibilité complète des deux
+// côtés, plafonds propres au 14-22 pour X (pm14CapsOk). shifts est toujours rétabli ; renvoie le poste de R ou null.
+function _gradePosteEchange(k,pid,X,R){
+  const day=shifts[k]||{};
+  const mine=Object.entries(day).filter(([p,v])=>v===R.id).map(([p])=>p);
+  if(mine.length!==1) return null;
+  const pR=mine[0], P=getPost(pR);
+  if(!P||pR===pid||P.overnight||P.chain||['coord','a','b','admin'].includes(pR)||_adelineProtected(k,pR,R.id)) return null;
+  delete day[pR]; delete day[pid];
+  let ok=false;
+  try{ ok=_adelineStrictOk(R,pid,k)&&_adelineStrictOk(X,pR,k)&&(pR!=='pm14'||pm14CapsOk(X,k)); }catch(e){ ok=false; }
+  day[pid]=X.id; day[pR]=R.id;
+  return ok?pR:null;
+}
+function gradePosteBalanceSanitize(months,allowedKeys){
+  const done=[]; if(!months||!months.length) return done;
+  const nm=id=>{ const d=docs.find(x=>x.id===id); return d?d.lastname:('#'+id); };
+  const allowed=new Set(); months.forEach(([yy,mm])=>{ const d2=dim(yy,mm); for(let d=1;d<=d2;d++){ const k=dkey(yy,mm,d); if(!allowedKeys||allowedKeys.has(k)) allowed.add(k); } });
+  const quarters=new Map(); months.forEach(([yy,mm])=>{ const q0=Math.floor(mm/3)*3; quarters.set(yy+'|'+q0,[yy,q0]); });
+  const trace=(k,pid,X,R,type,txt,sw)=>{
+    const P=getPost(pid)||{}, nom=P.name||pid;
+    done.push({dk:k,poste:pid,de:nm(X.id),a:R.lastname,type:type,jour:sw||undefined});
+    window._btViolations=window._btViolations||[];
+    window._btViolations.push({dk:k,postId:pid,docId:R.id,docName:R.firstname+' '+R.lastname,type:type,
+      detail:nom+' du '+k+' : '+nm(X.id)+' → '+R.lastname+(sw?(sw.indexOf('@')>0?' (qui lui cède son '+sw.split('@')[0]+' du '+sw.split('@')[1]+')':' (qui lui cède son '+sw+' du '+k+')'):'')+' ('+txt+')'});
+  };
+  Object.keys(POSTE_GRADES).forEach(pid=>{
+    const R0=POSTE_GRADES[pid]; if(!getPost(pid)) return;
+    quarters.forEach(([y,q0])=>{
+      const jours=gradePosteJoursTrim(pid,y,q0); if(!jours.length) return;
+      const poids=new Map(); docs.forEach(d=>poids.set(d.id,gradePostePoids(d,pid,jours)));
+      const charge=id=>{ const w=poids.get(id)||0; return w>0?gradePosteCompte(id,pid,jours)/w:Infinity; };
+      // 1) RANG : rendre la case à un meilleur rang
+      jours.filter(k=>allowed.has(k)).forEach(k=>{
+        const id=(shifts[k]||{})[pid]; if(id==null||_adelineProtected(k,pid,id)) return;
+        const X=docs.find(d=>d.id===id); if(!X) return;
+        const rx=posteGradeRang(X,pid); if(rx===0) return; // déjà au premier rang ; un grade sans droit (-1) est signalé par le contrôle
+        const lim=rx<0?R0.rangs.length:rx;
+        for(let r=0;r<lim;r++){
+          const cands=_gradePostePool(pid,r,jours).filter(R=>R.id!==X.id).sort((a,b)=>charge(a.id)-charge(b.id));
+          for(const R of cands){
+            const sw=_gradePosteTake(k,pid,X,R);
+            if(sw===null) continue;
+            trace(k,pid,X,R,'grade-poste-rang','rendu à un médecin d\'un meilleur rang : '+R0.rangs[r].join(' / '),sw);
+            return;
+          }
+        }
+      });
+      // 2) ÉQUILIBRE du premier rang
+      if(!GRADE_POSTE_BALANCE_ON||!R0.equilibre) return;
+      const pool=_gradePostePool(pid,0,jours); if(pool.length<2) return;
+      for(let it=0;it<80;it++){
+        const order=[...pool].sort((a,b)=>charge(b.id)-charge(a.id));
+        let moved=false;
+        outer:
+        for(const X of order){
+          const lx=charge(X.id); if(lx<=0) break;
+          const cells=jours.filter(k=>allowed.has(k)&&(shifts[k]||{})[pid]===X.id&&!_adelineProtected(k,pid,X.id)).sort().reverse();
+          if(!cells.length) continue;
+          const recv=pool.filter(R=>R.id!==X.id&&lx-charge(R.id)>GRADE_POSTE_GAP&&charge(R.id)+1/poids.get(R.id)<lx)
+            .sort((a,b)=>charge(a.id)-charge(b.id));
+          for(const R of recv){
+            for(const k of cells){
+              const sw=_gradePosteTake(k,pid,X,R);
+              if(sw===null) continue;
+              trace(k,pid,X,R,'grade-poste-equilibre','équilibre du trimestre entre '+R0.rangs[0].join(' / '),sw);
+              moved=true; break outer;
+            }
+          }
+        }
+        if(!moved) break;
+      }
+    });
+  });
+  if(done.length) console.log('⚖️ gradePosteBalanceSanitize : '+done.length+' case(s) déplacée(s).',done);
+  return done;
+}
 // [2026-10-19] Plafonds propres au 14-22 pour un médecin qui reprend un pm14 en fin de génération : plafond mensuel de
 // fiche (ex. Dabbour 4), 1 pm14 par semaine pour un généraliste (2 si pm14Priority), 1 par mois pour un assistant.
 function pm14CapsOk(doc,dk){
   if(docOverMonthCap(doc,'pm14',dk)) return false;
-  if(doc.role==='Médecin Généraliste'){
+  if(isMGRole(doc.role)){
     const back=(new Date(dk+'T12:00:00').getDay()+6)%7; let n=0;
     for(let i=0;i<7;i++){ if((shifts[_adjShiftDk(dk,i-back)]||{})['pm14']===doc.id) n++; }
     if(n>=(doc.pm14Priority?2:1)) return false;
@@ -12931,7 +13122,7 @@ function adjacentPostSanitize(months){
   const eligibleFor=(alt,pid,dk)=>{
     const post=getPost(pid); if(!alt||!post) return false;
     const repos=computeRepos(dk);
-    return alt.allowedPosts.includes(pid)&&isInContract(alt,dk)&&!alt.specialCase&&
+    return peutPoste(alt,pid)&&isInContract(alt,dk)&&!alt.specialCase&&
       !Object.values(shifts[dk]||{}).includes(alt.id)&&!repos.has(alt.id)&&
       !hardIndispoBlocks(alt,pid,dk)&&!unavailDowBlocks(alt,pid,dk)&&!constraintsBlock(alt,pid,dk)&&
       !gardeSpacingBlocks(alt,pid,dk)&&!nightOnUnavailBlocks(alt,pid,dk)&&!reposConflictsFuture(alt,dk,post)&&
@@ -13118,7 +13309,7 @@ function maxPostRuleSanitize(months){
   const strict=(alt,pid,dk)=>{
     const post=getPost(pid); if(!post) return false;
     const repos=computeRepos(dk);
-    return alt.allowedPosts.includes(pid)&&isInContract(alt,dk)&&!alt.specialCase&&
+    return peutPoste(alt,pid)&&isInContract(alt,dk)&&!alt.specialCase&&
       !Object.values(shifts[dk]||{}).includes(alt.id)&&!repos.has(alt.id)&&
       !hardIndispoBlocks(alt,pid,dk)&&!unavailDowBlocks(alt,pid,dk)&&!constraintsBlock(alt,pid,dk)&&
       !gardeSpacingBlocks(alt,pid,dk)&&!nightOnUnavailBlocks(alt,pid,dk)&&!reposConflictsFuture(alt,dk,post)&&
@@ -13228,7 +13419,7 @@ function catchUpSanitize(months){
     const post=getPost(pid); if(!post||!postActiveOnDay(post,dk)) return false;
     if(isAssistantRole(doc.role)&&(pid==='smur-j'||pid==='pm14')) return false;
     if(doc.specialCase||docHasRule(doc,'only_24h')) return false;
-    if(!doc.allowedPosts.includes(pid)||!isInContract(doc,dk)) return false;
+    if(!peutPoste(doc,pid)||!isInContract(doc,dk)) return false;
     if(Object.values(shifts[dk]||{}).includes(doc.id)) return false;
     if(computeRepos(dk).has(doc.id)) return false;
     if(hardIndispoBlocks(doc,pid,dk)||unavailDowBlocks(doc,pid,dk)||constraintsBlock(doc,pid,dk)||gardeSpacingBlocks(doc,pid,dk)) return false;
@@ -13296,7 +13487,7 @@ function assistantFloorSanitize(months){
     const post=getPost(pid); if(!post||!postActiveOnDay(post,dk)) return false;
     if(isAssistantRole(doc.role)&&(pid==='smur-j'||pid==='pm14')) return false;
     if(doc.specialCase||docHasRule(doc,'only_24h')) return false;
-    if(!doc.allowedPosts.includes(pid)||!isInContract(doc,dk)) return false;
+    if(!peutPoste(doc,pid)||!isInContract(doc,dk)) return false;
     if(Object.values(shifts[dk]||{}).includes(doc.id)) return false;
     if(computeRepos(dk).has(doc.id)) return false;
     if(hardIndispoBlocks(doc,pid,dk)||unavailDowBlocks(doc,pid,dk)||constraintsBlock(doc,pid,dk)||gardeSpacingBlocks(doc,pid,dk)) return false;
@@ -13380,7 +13571,7 @@ function _adelineReason(alt,pid,dk,okSpecial,relax48){
   const post=getPost(pid); if(!alt||!post||!postActiveOnDay(post,dk)) return 'poste fermé';
   if(alt.active===false) return 'inactif';
   if(alt.specialCase&&!okSpecial) return 'cas spécial';
-  if(!alt.allowedPosts.includes(pid)) return 'poste non autorisé';
+  if(!peutPoste(alt,pid)) return 'poste non autorisé';
   if(!isInContract(alt,dk)) return 'hors contrat';
   if(gardeFinitHorsContrat(alt,pid,dk)) return 'garde finissant après la fin du contrat'; // [2026-11-15 GARDE-DERNIER-JOUR-CONTRAT] règle ferme, même en repli
   if(Object.values(shifts[dk]||{}).includes(alt.id)) return 'déjà un poste ce jour';
@@ -13589,7 +13780,7 @@ function demiGardeWEPass(months,keys){
             if(loadH<=1){ const sc=-loadH; if(!best||sc<best.sc) best={dk,p,H,second:H,sc}; return; }
             // sinon un autre médecin pleinement éligible à la garde, au plus 1 garde de WE ce mois-ci, sans WE voisin
             docs.forEach(R=>{ if(R.active===false||R.id===B.id||R.id===H) return;
-              if(!(R.allowedPosts||[]).includes(p)) return;
+              if(!peutPoste(R,p)) return;
               const l=_monthWEGardes(R.id,mp); if(l>1) return;
               if(docHasAdjacentWeekendGarde(dk,R.id)||_weNearDay(R.id,dk)) return;
               if(!_adelineStrictOk(R,p,dk)) return;
@@ -13921,7 +14112,7 @@ function pm14HoleFill(months){
       if(shifts[dk]&&shifts[dk]['pm14']) continue;
       let pool=docs.filter(doc=>{
         if(!_adelineStrictOk(doc,'pm14',dk)||docAdjacentSameGroup(dk,'pm14',doc.id)) return false;
-        if(doc.role==='Médecin Généraliste'&&weekCount(doc.id,dk)>=(doc.pm14Priority?2:1)) return false;
+        if(isMGRole(doc.role)&&weekCount(doc.id,dk)>=(doc.pm14Priority?2:1)) return false;
         if(isAssistantRole(doc.role)&&monthCount(doc.id,mp)>=1) return false;
         return true;
       });
@@ -13936,7 +14127,7 @@ function pm14HoleFill(months){
         const plans=[];
         docs.forEach(X=>{
           if(X.active===false||X.specialCase||!(X.allowedPosts||[]).includes('pm14')||docAdjacentSameGroup(dk,'pm14',X.id)) return;
-          if(X.role==='Médecin Généraliste'&&weekCount(X.id,dk)>=(X.pm14Priority?2:1)) return;
+          if(isMGRole(X.role)&&weekCount(X.id,dk)>=(X.pm14Priority?2:1)) return;
           if(isAssistantRole(X.role)&&monthCount(X.id,mp)>=1) return;
           const mine=Object.entries(shifts[dk]||{}).filter(([p,v])=>v===X.id).map(([p])=>p);
           if(mine.length!==1) return;
@@ -13967,7 +14158,7 @@ function pm14HoleFill(months){
       }
       pool=fridayClashFilter(pool,dk,'soir'); // [2026-10-21] pas de soirée de vendredi si une nuit de vendredi le même mois (règle molle)
       pool.sort((a,b)=>{
-        const ra=a.role==='Médecin Généraliste'?0:isAssistantRole(a.role)?1:2, rb=b.role==='Médecin Généraliste'?0:isAssistantRole(b.role)?1:2;
+        const ra=isMGRole(a.role)?0:isAssistantRole(a.role)?1:2, rb=isMGRole(b.role)?0:isAssistantRole(b.role)?1:2;
         if(ra!==rb) return ra-rb;
         return monthCount(a.id,mp)-monthCount(b.id,mp);
       });
@@ -13992,7 +14183,7 @@ function finalHoleFill(months){
         if((shifts[dk]||{})[p.id]) return;
         const repos=computeRepos(dk);
         const _poolOf=()=>docs.filter(doc=>
-          doc.allowedPosts.includes(p.id)&&
+          peutPoste(doc,p.id)&&
           isInContract(doc,dk)&&
           !doc.specialCase&&
           !Object.values(shifts[dk]||{}).includes(doc.id)&&
@@ -14121,7 +14312,7 @@ function refillSanitizedPosts(fixedList){
       if((shifts[f.dk]||{})[pid]) return; // déjà recomblé entre-temps
       const repos=computeRepos(f.dk);
       const _pool=docs.filter(doc=>
-        doc.allowedPosts.includes(pid)&&
+        peutPoste(doc,pid)&&
         isInContract(doc,f.dk)&&
         !doc.specialCase&&
         !Object.values(shifts[f.dk]||{}).includes(doc.id)&&
@@ -14312,7 +14503,7 @@ function solveurExtraire(months){
     const JOUR_DE={'coord-n':'coord','satmu-n':'a','smur-n':'b'}, deja=new Set(elig.concat(forcables).map(([ci,d])=>ci+'|'+d)), chainables=[];
     demande.forEach((c,ci)=>{ if(!JOUR_DE[c.pid]) return; const cp=getPost(c.pid);
       actifs.forEach(d=>{ if(deja.has(ci+'|'+d.id)) return;
-        if(!isInContract(d,c.dk)||!(d.allowedPosts||[]).includes(c.pid)||!(d.allowedPosts||[]).includes(JOUR_DE[c.pid])) return;
+        if(!isInContract(d,c.dk)||!peutPoste(d,c.pid)||!(d.allowedPosts||[]).includes(JOUR_DE[c.pid])) return;
         if(docHasNoChain(d,JOUR_DE[c.pid])) return;
         if(isUnavailDow(d,c.dk)&&!docGetRules(d,'night_on_unavail').some(r=>(r.posts||[]).includes(c.pid))) return;
         const absent=dk=>indispos.some(i=>i.docId===d.id&&dk>=i.start&&dk<=i.end&&i.type!=='pref'&&i.type!=='unavail_post');
@@ -14340,13 +14531,33 @@ function solveurExtraire(months){
       // moins les heures faites depuis le début du contrat (solveurCibleContrat).
       cibleQ:(function(){ try{ const cc=solveurCibleContrat(d,jours[0],jours[jours.length-1]); if(cc!=null) return cc;
         return months.length>1?(docQuarterTarget(d,months[0][0],months[0][1])||0):(docMonthTarget(d,months[0][0],months[0][1])||0); }catch(e){ return 0; } })(),
-      maxH:(+d.targetHours||0)*semaines+30*semaines/13, fenetreDoublure:doublureWindow(d), regles:(d.rules||[]).filter(r=>r&&r.active!==false), allowed:d.allowedPosts||[],
+      maxH:(+d.targetHours||0)*semaines+30*semaines/13, fenetreDoublure:doublureWindow(d), regles:(d.rules||[]).filter(r=>r&&r.active!==false), allowed:(d.allowedPosts||[]).filter(function(p){ return posteGradeOk(d,p); }), /* [2026-12-02 TRIPLE-ZERO] grade sans droit écarté */
       enContrat:jours.filter(dk=>isInContract(d,dk)).length }));
     const E={ mois:pref, debut:jours[0], jours, info, demande, elig, forcables, chainables, souhaits, autour, fixes, docs:docsInfo,
       heures:demande.map(c=>postHours(getPost(c.pid),c.dk)), vendredi:demande.map(c=>dowOf(c.dk)===5&&!isHoliday(c.dk)),
       dow:Object.fromEntries(jours.map(dk=>[dk,dowOf(dk)])), ferie:jours.filter(dk=>isHoliday(dk)),
       noms:actifs.map(d=>({local_id:d.id,lastname:d.lastname||'',special_case:!!d.specialCase,extra_profile:{unavailDow:d.unavailDow||[]},contract_start:d.contractStart||null,contract_end:d.contractEnd||null})),
       indispos:indispos.map(i=>({docId:i.docId,start:i.start,end:i.end,type:i.type,posteId:i.posteId||null})) };
+    // [2026-12-02 TRIPLE-ZERO] Postes servis par grade (POSTE_GRADES) : rang de chaque médecin autorisé, et pour l'équilibre du premier
+    // rang, par trimestre touché par la période : cases à décider (indices de demande), cases déjà tenues hors de ces cases (autres mois
+    // du trimestre, cases figées) et part attendue de chacun (gradePostePoids, comme la passe de fin du moteur).
+    E.gradesPostes=Object.keys(POSTE_GRADES).filter(pid=>getPost(pid)).map(pid=>{
+      const R0=POSTE_GRADES[pid], rang={};
+      actifs.forEach(d=>{ if(peutPoste(d,pid)) rang[d.id]=posteGradeRang(d,pid); });
+      const trims=[];
+      if(R0.equilibre){
+        const qs=new Map(); months.forEach(([y,m])=>{ const q0=Math.floor(m/3)*3; qs.set(y+'|'+q0,[y,q0]); });
+        qs.forEach(([y,q0],cle)=>{
+          const jq=gradePosteJoursTrim(pid,y,q0); if(!jq.length) return;
+          const cases=[]; demande.forEach((c,ci)=>{ if(c.pid===pid&&jq.includes(c.dk)) cases.push(ci); });
+          const fixe={}, poids={};
+          actifs.forEach(d=>{ if(rang[d.id]!==0) return; const w=gradePostePoids(d,pid,jq); if(w<=0) return;
+            poids[d.id]=Math.round(w*10000)/10000; fixe[d.id]=gradePosteCompte(d.id,pid,jq); });   // shifts : cases à décider déjà retirées
+          trims.push({cle,cases,fixe,poids});
+        });
+      }
+      return {pid,equilibre:!!R0.equilibre,rang,trims};
+    });
     const depart={objectif:Infinity,affectations:{},trous:[],forces:0,demi:demiAvant.map(o=>({dk:o.dk,pid:o.pid,doc:o.doc,heures:o.heures,second:o.second}))};
     demande.forEach(c=>{ const d=reel[c.dk][c.pid]; if(d!=null) (depart.affectations[c.dk]=depart.affectations[c.dk]||{})[c.pid]=d; });
     return {E,depart,reel,jours,demande,demiAvant};
@@ -14615,7 +14826,7 @@ async function confirmGenerate(){
     // [FIX 2026-08-03] Exclure pm14 (neutre 72h) — aligne le COMPTAGE sur l'ENFORCEMENT
     // gardeSpacingBlocks : sinon 9 faux-positifs pm14 gonflaient `hard`, écrasant le
     // départage qualité (équité heures term E) dans la sélection best-of-N.
-    _scopeKeys.forEach(dk=>{ for(const [pid,docId] of Object.entries(shifts[dk]||{})){ if(!docId||pid==='pm14'||!_isGardeP(pid)) continue; for(const off of [-1,-2]){ const d2=new Date(dk+'T12:00:00'); d2.setDate(d2.getDate()+off); const dk2=d2.toISOString().slice(0,10); if(Object.entries(shifts[dk2]||{}).some(([p2,did])=>did===docId&&p2!=='pm14'&&_isGardeP(p2))){ sp++; break; } } } });
+    _scopeKeys.forEach(dk=>{ for(const [pid,docId] of Object.entries(shifts[dk]||{})){ if(!docId||ESPACEMENT_NEUTRE_PIDS.includes(pid)||!_isGardeP(pid)) continue; /* [2026-12-02 TRIPLE-ZERO] */ for(const off of [-1,-2]){ const d2=new Date(dk+'T12:00:00'); d2.setDate(d2.getDate()+off); const dk2=d2.toISOString().slice(0,10); if(Object.entries(shifts[dk2]||{}).some(([p2,did])=>did===docId&&!ESPACEMENT_NEUTRE_PIDS.includes(p2)&&_isGardeP(p2))){ sp++; break; } } } });
     if(sp) P.push({code:'espacement72h',n:sp});
     // [2026-10-22] Règle de fiche « max gardes par mois » (ex. Monami) : un dépassement est un défaut DUR du tirage, pour que le meilleur des N tirages
     // et la retouche l'évitent (le filet de fin de génération laisse la garde en place si aucun médecin n'est éligible).
@@ -14625,7 +14836,7 @@ async function confirmGenerate(){
       const NT=['coord-n','smur-n','satmu-n']; const tc={}; docs.forEach(d=>{tc[d.id]={}; NT.forEach(np=>tc[d.id][np]=0);});
       _scopeKeys.forEach(dk=>{ const day=shifts[dk]||{}; NT.forEach(np=>{const id=day[np]; if(id&&tc[id]) tc[id][np]++;}); });
       let mixBad=0;
-      docs.filter(d=>d.targetHours>0&&!d.specialCase).forEach(d=>{ const al=NT.filter(np=>d.allowedPosts.includes(np)); if(al.length<2)return; const v=al.map(np=>tc[d.id][np]); if(Math.max(...v)-Math.min(...v)>5) mixBad++; });
+      docs.filter(d=>d.targetHours>0&&!d.specialCase).forEach(d=>{ const al=NT.filter(np=>peutPoste(d,np)); if(al.length<2)return; const v=al.map(np=>tc[d.id][np]); if(Math.max(...v)-Math.min(...v)>5) mixBad++; });
       if(mixBad) P.push({code:'mixNuits',n:mixBad});
     }
     return P;
@@ -14733,7 +14944,7 @@ async function confirmGenerate(){
         ['we-doublure']                                      // doublure WE
       ];
       const KG=5; // poids calibré (harnais) — parité avec l'équité heures (e≈68 → c≈71)
-      const eligG=(doc,grp)=>grp.some(p=>(doc.allowedPosts||[]).includes(p));
+      const eligG=(doc,grp)=>grp.some(p=>peutPoste(doc,p));
       const cntG=(doc,grp)=>{ let t=0; for(let m=0;m<12;m++){ const d2=dim(YEAR,m); for(let dd=1;dd<=d2;dd++){ const day=shifts[dkey(YEAR,m,dd)]||{}; grp.forEach(p=>{ if(day[p]===doc.id) t++; }); } } return t; };
       const poolG=docs.filter(d=>d.targetHours>0&&!d.specialCase);
       const rolesG=[...new Set(poolG.map(d=>d.role))];
@@ -14895,7 +15106,7 @@ async function confirmGenerate(){
             undo(log); if(!ok) return null;
             const log2=[]; pids.forEach(q=>setCell(c.dk,q,R.id,log2)); return log2; }});
           out.push({kind:'daySwap',label:'cession contre poste de jour à '+R.lastname,run:()=>{
-            if(!_polPH.has(R.id)&&!isAssistantRole(R.role)&&R.role!=='Médecin Généraliste') return null;
+            if(!_polPH.has(R.id)&&!isAssistantRole(R.role)&&!isMGRole(R.role)) return null;
             const sw=_dayPostSwap(c.dk,pids,X,R); if(!sw) return null;
             const log=[]; pids.forEach(q=>setCell(c.dk,q,R.id,log)); setCell(c.dk,sw,X.id,log); return log; }});
         });
@@ -15033,6 +15244,8 @@ async function confirmGenerate(){
     try{ R.fridayBalance=fridayBalanceSanitize(months); }catch(e){ console.warn('fridayBalanceSanitize error:',e); }
     // [2026-11-21 N16-VENDREDI] Équilibre des 18-09 du vendredi (n16) entre les médecins autorisés, par trimestre (règle molle).
     try{ R.n16Friday=n16FridayBalanceSanitize(months,new Set(_scopeKeys.filter(dk=>dk>=_todayDk))); }catch(e){ console.warn('n16FridayBalanceSanitize error:',e); } // [2026-11-22 N16-JOURS-PASSES] jours à venir seulement : les jours passés sont remis à l'identique après chaque tirage, un déplacement fait là s'écrivait au journal puis disparaissait
+    // [2026-12-02 TRIPLE-ZERO] Postes servis par grade (GU3.0 WE, 2x TARD) : rang respecté, puis équilibre du premier rang par trimestre (jours à venir).
+    try{ R.gradePoste=gradePosteBalanceSanitize(months,new Set(_scopeKeys.filter(dk=>dk>=_todayDk))); }catch(e){ console.warn('gradePosteBalanceSanitize error:',e); }
     try{ R.pm16Double=pm16DoubleSanitize(months); }catch(e){ console.warn('pm16DoubleSanitize error:',e); }
     // [2026-10-17] Dernier filet du poste 14-22 (non impératif, donc absent de finalHoleFill) : 2 trous en T1 2027 (22/03, 24/03).
     try{ R.pm14Fill=pm14HoleFill(months); }catch(e){ console.warn('pm14HoleFill error:',e); }
@@ -15101,6 +15314,7 @@ async function confirmGenerate(){
   try{ window.__polishStats=await _polish(); }catch(e){ console.warn('[POLISH]',e); }   // [2026-08-19] cf. ci-dessus : aligner le rapport sur le tirage RETENU
   // [2026-11-21 N16-VENDREDI] l'amélioration progressive peut déplacer des n16 entre PH : équilibre des 18-09 du vendredi refait sur le tirage retenu (jours à venir)
   try{ window.__n16Friday=n16FridayBalanceSanitize(months,new Set(_scopeKeys.filter(dk=>dk>=_todayDk))); }catch(e){ console.warn('n16FridayBalanceSanitize error:',e); }
+  try{ window.__gradePoste=gradePosteBalanceSanitize(months,new Set(_scopeKeys.filter(dk=>dk>=_todayDk))); }catch(e){ console.warn('gradePosteBalanceSanitize error:',e); } // [2026-12-02 TRIPLE-ZERO] l'amélioration progressive peut aussi déplacer ces postes
   // [2026-11-15 DEMI-GARDE-WE] demi-gardes de WE de jour (règle de fiche), une seule fois, sur le tirage retenu ; consignées dans le journal des écarts
   try{ const _dg=demiGardeWEPass(months,_scopeKeys); window.__demiGardeWE=_dg; if(_dg.length){ window._btViolations=(window._btViolations||[]).concat(_dg); console.log('[DEMI-GARDE-WE]',_dg); } }catch(e){ console.warn('demiGardeWEPass error:',e); }
   // [2026-11-16 D6-REPRODUCTIBLE] fiche de reproduction : avec les mêmes données, ces valeurs redonnent le même planning
@@ -15571,12 +15785,17 @@ function constraintsBlock(doc, pid, dk){
 // 72h de repos réel, soit au moins 3 jours calendaires d'écart entre deux
 // gardes. Donc un écart de 1 ou 2 jours est interdit, quel que soit le jour
 // de la semaine concerné.
+// [2026-12-02 TRIPLE-ZERO] Postes de soirée 14 h – 22 h neutres vis-à-vis de l'espacement de 72 h (ni cible, ni voisin) : le pm14 (depuis le
+// 28/07) et sa doublure 2x TARD, créée le 02/12/2026 avec « repos » coché comme le pm14. Sans cela, un triple zéro de GU3.0 WE le samedi
+// ne pouvait plus faire 2x TARD le jeudi ni le vendredi, et l'équilibre entre triple zéro devenait impossible (constaté au banc).
+const ESPACEMENT_NEUTRE_PIDS=['pm14','2x-14-22-1796215894886'];
 function gardeSpacingBlocks(doc, pid, dk){
   const post=getPost(pid);
   // [FIX 2026-07-28] pm14 est neutre vis-à-vis de l'espacement 72h : il conserve son repos
   // J+1 (cf. computeRepos) mais n'impose ni ne subit la règle des 72h — ni comme poste cible
   // ci-dessous, ni comme voisin dans le scan plus bas (p2!=='pm14').
-  if(!post||!isGardePost(post)||post.id==='pm14') return false;
+  // [2026-12-02 TRIPLE-ZERO] 2x TARD (« 2x 14-22 », doublure du 14-22) est neutre comme le pm14 (ESPACEMENT_NEUTRE_PIDS) : son repos J+1 reste.
+  if(!post||!isGardePost(post)||ESPACEMENT_NEUTRE_PIDS.includes(post.id)) return false;
   // [FIX 2026-07-18d] REVIREMENT du [FIX 2026-07-15] à la demande explicite de
   // l'utilisateur : pm16 respecte À NOUVEAU l'espacement 72h avec toute garde
   // (semaine, WE, doublure, n16), en avant comme en arrière — le diagnostic
@@ -15593,7 +15812,7 @@ function gardeSpacingBlocks(doc, pid, dk){
   for(const offset of (_gardeSpacingRelaxed?[-1,1]:[-2,-1,1,2])){
     const d2=new Date(dk+'T12:00:00');d2.setDate(d2.getDate()+offset);
     const dk2=d2.toISOString().slice(0,10);
-    if(dayEntries(dk2).some(([p2,did])=>did===doc.id&&p2!=='pm14'&&isGardePost(getPost(p2)))) return true;
+    if(dayEntries(dk2).some(([p2,did])=>did===doc.id&&!ESPACEMENT_NEUTRE_PIDS.includes(p2)&&isGardePost(getPost(p2)))) return true;
   }
   return false;
 }
@@ -15648,7 +15867,7 @@ function prefCandidatePids(stored,dk,doc){
   const sec=prefSection(stored);
   if(!sec) return [resolveStoredPosteId(stored)];
   const CH=['coord','a','b'];
-  const list=posts.filter(p=>sectionHasPost(sec,p)&&postActiveOnDay(p,dk)&&(!doc||(doc.allowedPosts||[]).includes(p.id))).map(p=>p.id);
+  const list=posts.filter(p=>sectionHasPost(sec,p)&&postActiveOnDay(p,dk)&&(!doc||peutPoste(doc,p.id))).map(p=>p.id);
   return list.filter(id=>!CH.includes(id)).concat(list.filter(id=>CH.includes(id)));
 }
 function prefSatisfiedOn(i){
@@ -15808,7 +16027,7 @@ function generateAlgo(ptargets, genYear, genMonth){
   // reste vide alors que des médecins largement sous quota mensuel/gardes existent mais
   // sont écartés d'une poignée d'heures près de leur plafond annuel.
   function underAnnualCap(doc,checkPost,checkDk,toleranceHours){
-    if(doc.role==='Médecin Généraliste') return true;
+    if(isMGRole(doc.role)) return true;
     const tol=toleranceHours||0;
     return ((yearHtd[doc.id]||0)+(docH[doc.id]||0)+(postHours(checkPost,checkDk)||0))<=(annualTarget(doc,gy)||0)+tol;
   }
@@ -16071,7 +16290,7 @@ function generateAlgo(ptargets, genYear, genMonth){
   // on le force à true même si localStorage a une valeur stale.
   // On ne force JAMAIS à false — les choix faits via le modal UI sont respectés.
   {const _pm14PrioSrc=new Set((CLIENT_CONFIG.physicians||[]).filter(d=>d.pm14Priority===true).map(d=>d.ln));
-   docs.forEach(d=>{ if(d.role==='Médecin Généraliste'&&_pm14PrioSrc.has(d.lastname)) d.pm14Priority=true; });}
+   docs.forEach(d=>{ if(isMGRole(d.role)&&_pm14PrioSrc.has(d.lastname)) d.pm14Priority=true; });}
 
   const yearPm14MG={}; // pm14 effectués cette année (MG pm14Priority uniquement — pour équilibre annuel)
   docs.forEach(d=>{
@@ -16240,7 +16459,7 @@ function generateAlgo(ptargets, genYear, genMonth){
     }
     yearU3ASS[d.id]=u3ass;
     // pm14 annuel pour les MG pm14Priority (équilibre inter-mois)
-    if(d.role==='Médecin Généraliste'&&d.pm14Priority){
+    if(isMGRole(d.role)&&d.pm14Priority){
       let pm14y=0;
       for(let m=0;m<12;m++){
         const d2m=dim(gy,m);
@@ -16335,7 +16554,7 @@ function generateAlgo(ptargets, genYear, genMonth){
       if(isTolerated) return; // remplaçant légitime déjà en place
       // Ne déloger que si ch peut réellement reprendre le poste ensuite (Étape 3 servira de
       // garantie minimale) — sinon on laisserait le poste vide alors qu'il était couvert.
-      if(!ch.allowedPosts.includes(post.chain)||reposConflictsFuture(ch,dk,cpPost)||nightOnUnavailBlocks(ch,post.chain,dk)) return;
+      if(!peutPoste(ch,post.chain)||reposConflictsFuture(ch,dk,cpPost)||nightOnUnavailBlocks(ch,post.chain,dk)) return;
       // [FIX 2026-07-18g] Ne jamais déloger une affectation issue d'un desiderata validé
       if(isPrefAssignment(dk,post.chain)) return;
       // Poste occupé par quelqu'un sans droit particulier (assigné indépendamment par la
@@ -16361,7 +16580,7 @@ function generateAlgo(ptargets, genYear, genMonth){
     const adminPriorityPosts=['admin'];
     const isOnAdminPriority=d=>adminPriorityPosts.some(pid=>shifts[dk][pid]===d.id);
     const adminCandidates=docs.filter(d=>
-      isInContract(d,dk)&&d.id!==ch.id&&d.allowedPosts.includes(post.chain)&&
+      isInContract(d,dk)&&d.id!==ch.id&&peutPoste(d,post.chain)&&
       !repos.has(d.id)&&!indispos.some(i=>i.docId===d.id&&dk>=i.start&&dk<=i.end)&&
       // Ne jamais donner une 2e garde de nuit à quelqu'un qui en a déjà une ce soir-là —
       // sinon plusieurs appels de chaînage (coord/A/B) le même jour peuvent chacun lui en
@@ -16378,7 +16597,7 @@ function generateAlgo(ptargets, genYear, genMonth){
       .filter(d=>adminRatio(d)<chRatio-0.15) // un peu plus en retard que le titulaire du jour
       .sort((a,b)=>adminRatio(a)-adminRatio(b))[0];
     // Étape 1
-    const canSelf=!adminPriorityCandidate&&ch.allowedPosts.includes(post.chain)&&chainUnderQuota(ch)&&!reposConflictsFuture(ch,dk,cpPost)&&!nightOnUnavailBlocks(ch,post.chain,dk)&&!specialDateExcluded(ch)&&!gardeSpacingBlocks(ch,post.chain,dk)&&!forbidPostDowBlocks(ch,post.chain,dk); // [FIX 2026-07-29] exclusion datée
+    const canSelf=!adminPriorityCandidate&&peutPoste(ch,post.chain)&&chainUnderQuota(ch)&&!reposConflictsFuture(ch,dk,cpPost)&&!nightOnUnavailBlocks(ch,post.chain,dk)&&!specialDateExcluded(ch)&&!gardeSpacingBlocks(ch,post.chain,dk)&&!forbidPostDowBlocks(ch,post.chain,dk); // [FIX 2026-07-29] exclusion datée
     if(canSelf){
       logChainToleranceIfUsed(ch);
       shifts[dk][post.chain]=ch.id;
@@ -16395,7 +16614,7 @@ function generateAlgo(ptargets, genYear, genMonth){
     const priorityPosts=adminPriorityCandidate?adminPriorityPosts:(post.chain==='satmu-n'||post.chain==='smur-n'?['admin']:[]);
     const isOnPriority=d=>priorityPosts.some(pid=>shifts[dk][pid]===d.id);
     const eligible1=(adminPriorityCandidate?[adminPriorityCandidate]:docs.filter(d=>
-      isInContract(d,dk)&&d.id!==ch.id&&d.allowedPosts.includes(post.chain)&&
+      isInContract(d,dk)&&d.id!==ch.id&&peutPoste(d,post.chain)&&
       !repos.has(d.id)&&!indispos.some(i=>i.docId===d.id&&dk>=i.start&&dk<=i.end)&&
       // [FIX 2026-07-16] Même garde-fou que adminCandidates ci-dessus (~L6897) : ce filtre
       // de repli est une réimplémentation séparée qui ne l'avait pas — un médecin déjà
@@ -16441,7 +16660,7 @@ function generateAlgo(ptargets, genYear, genMonth){
       const nightHolder=nightHolderId?docs.find(x=>x.id===nightHolderId):null;
       if(nightHolder&&nightHolder.id!==ch.id&&
          isInContract(nightHolder,dk)&&
-         nightHolder.allowedPosts.includes(post.id)&&
+         peutPoste(nightHolder,post.id)&&
          !(post.id==='b'&&!nightHolder.allowedPosts.includes('smur-n'))&&
          !Object.entries(shifts[dk]||{}).some(([p,id])=>id===nightHolder.id&&p!==post.chain)
       ){
@@ -16490,12 +16709,12 @@ function generateAlgo(ptargets, genYear, genMonth){
       const altCandidates=docs.filter(alt=>
         alt.id!==ch.id&&
         isInContract(alt,dk)&&
-        alt.allowedPosts.includes(post.id)&&
+        peutPoste(alt,post.id)&&
         !(post.id==='b'&&!alt.allowedPosts.includes('smur-n'))&&
         (!Object.values(shifts[dk]||{}).includes(alt.id)||swappableCurrentPid(alt))&&
         !hardIndispoBlocks(alt,post.chain,dk)&&
         !repos.has(alt.id)&&
-        alt.allowedPosts.includes(post.chain)&&
+        peutPoste(alt,post.chain)&&
         chainUnderQuotaSwap(alt)&&
         !reposConflictsFuture(alt,dk,cpPost)&&
         !nightOnUnavailBlocks(alt,post.chain,dk)&&
@@ -16516,7 +16735,7 @@ function generateAlgo(ptargets, genYear, genMonth){
           bertrandCheck:(()=>{ const alt=docs.find(d=>d.lastname==='BERTRAND'); if(!alt) return 'not found';
             return {
               notCh:alt.id!==ch.id, isInContract:isInContract(alt,dk),
-              allowedB:alt.allowedPosts.includes(post.id), allowedSmurN:alt.allowedPosts.includes('smur-n'),
+              allowedB:peutPoste(alt,post.id), allowedSmurN:alt.allowedPosts.includes('smur-n'),
               freeOrSwappable:(!Object.values(shifts[dk]||{}).includes(alt.id)||!!swappableCurrentPid(alt)),
               hardIndispoBlocks:hardIndispoBlocks(alt,post.chain,dk), repos:repos.has(alt.id),
               chainUnderQuotaSwap:chainUnderQuotaSwap(alt), reposConflictsFuture:reposConflictsFuture(alt,dk,cpPost),
@@ -16579,7 +16798,7 @@ function generateAlgo(ptargets, genYear, genMonth){
     // préserver le chaînage. TEST (2026-07-06) : plafond dur annuel — ne pas dépasser la
     // cible même ici.
     const _chAnnOk=underAnnualCap(ch,cpPost);
-    if(_chAnnOk&&!ch.specialCase&&ch.allowedPosts.includes(post.chain)&&!reposConflictsFuture(ch,dk,cpPost)&&!nightOnUnavailBlocks(ch,post.chain,dk)&&!specialDateExcluded(ch)&&!gardeSpacingBlocks(ch,post.chain,dk)){
+    if(_chAnnOk&&!ch.specialCase&&peutPoste(ch,post.chain)&&!reposConflictsFuture(ch,dk,cpPost)&&!nightOnUnavailBlocks(ch,post.chain,dk)&&!specialDateExcluded(ch)&&!gardeSpacingBlocks(ch,post.chain,dk)){
       shifts[dk][post.chain]=ch.id;
       if(cpPost){
         docH[ch.id]+=(postHours(cpPost)||0);
@@ -16622,7 +16841,7 @@ function generateAlgo(ptargets, genYear, genMonth){
     // (ce qu'Étape 6 sait résoudre) — l'ancienne double-exigence empêchait Étape 6 de
     // jamais s'exécuter dans ce cas précis, alors qu'un remplaçant libre pour la
     // doublure du dimanche (ex: BERTRAND) existait bel et bien.
-    if(!ch.specialCase&&ch.allowedPosts.includes(post.chain)&&
+    if(!ch.specialCase&&peutPoste(ch,post.chain)&&
        !nightOnUnavailBlocks(ch,post.chain,dk)&&!specialDateExcluded(ch)&&
        !unavailDowBlocks(ch,post.chain,dk)&&!constraintsBlock(ch,post.chain,dk)&&
        underAnnualCap(ch,cpPost)&&reposConflictsFuture(ch,dk,cpPost)){
@@ -16653,8 +16872,8 @@ function generateAlgo(ptargets, genYear, genMonth){
           const altCandidates=docs.filter(alt=>
             alt.id!==ch.id&&
             isInContract(alt,conflictDk)&&
-            alt.allowedPosts.includes(conflictPid)&&
-            (!hasChainSource||alt.allowedPosts.includes(chainSourcePost.id))&&
+            peutPoste(alt,conflictPid)&&
+            (!hasChainSource||peutPoste(alt,chainSourcePost.id))&&
             !Object.values(shifts[conflictDk]||{}).includes(alt.id)&&
             !hardIndispoBlocks(alt,conflictPid,conflictDk)&&
             !computeRepos(conflictDk).has(alt.id)&&
@@ -16719,7 +16938,7 @@ function generateAlgo(ptargets, genYear, genMonth){
     if(_dbg6b){
       window._e6bTrace=window._e6bTrace||[];
       window._e6bTrace.push({step:'gate',dk,ch:ch.firstname+' '+ch.lastname,
-        specialCase:ch.specialCase,allowedPosts:ch.allowedPosts.includes(post.chain),
+        specialCase:ch.specialCase,allowedPosts:peutPoste(ch,post.chain),
         chainUnderQuota:chainUnderQuota(ch),reposConflictsFuture:reposConflictsFuture(ch,dk,cpPost),
         nightOnUnavailBlocks:nightOnUnavailBlocks(ch,post.chain,dk),specialDateExcluded:specialDateExcluded(ch),
         unavailDowBlocks:unavailDowBlocks(ch,post.chain,dk),constraintsBlock:constraintsBlock(ch,post.chain,dk),
@@ -16727,7 +16946,7 @@ function generateAlgo(ptargets, genYear, genMonth){
       });
     }
     // [FIX 2026-07-16] chainUnderQuota(ch) retiré ici aussi, même raison qu'Étape 6.
-    if(!ch.specialCase&&ch.allowedPosts.includes(post.chain)&&
+    if(!ch.specialCase&&peutPoste(ch,post.chain)&&
        !reposConflictsFuture(ch,dk,cpPost)&&!nightOnUnavailBlocks(ch,post.chain,dk)&&!specialDateExcluded(ch)&&
        !unavailDowBlocks(ch,post.chain,dk)&&!constraintsBlock(ch,post.chain,dk)&&
        underAnnualCap(ch,cpPost)&&gardeSpacingBlocks(ch,post.chain,dk)){
@@ -16748,8 +16967,8 @@ function generateAlgo(ptargets, genYear, genMonth){
         const altCandidates=docs.filter(alt=>
           alt.id!==ch.id&&
           isInContract(alt,conflictDk)&&
-          alt.allowedPosts.includes(conflictPid)&&
-          (!hasChainSource||alt.allowedPosts.includes(chainSourcePost.id))&&
+          peutPoste(alt,conflictPid)&&
+          (!hasChainSource||peutPoste(alt,chainSourcePost.id))&&
           !Object.values(shifts[conflictDk]||{}).includes(alt.id)&&
           !hardIndispoBlocks(alt,conflictPid,conflictDk)&&
           !computeRepos(conflictDk).has(alt.id)&&
@@ -16837,7 +17056,7 @@ function generateAlgo(ptargets, genYear, genMonth){
     const dayHolderId=shifts[dk][dayPid];
     const dayHolder=dayHolderId?docs.find(x=>x.id===dayHolderId):null;
     const ok=dayHolder&&dayHolder.id!==nightCh.id&&
-      nightCh.allowedPosts.includes(dayPid)&&
+      peutPoste(nightCh,dayPid)&&
       !(dayPid==='b'&&!nightCh.allowedPosts.includes('smur-n'))&&
       isInContract(nightCh,dk)&&
       // [FIX 2026-07-18g] Ne jamais déloger un titulaire du jour issu d'un desiderata validé
@@ -16870,7 +17089,7 @@ function generateAlgo(ptargets, genYear, genMonth){
   // Plus de rotation statique (index fragile) — le tri auto-équilibre par construction.
   // DEBUG v12
   window._pm14RotDebug={
-    allMGpm14State:docs.filter(d=>d.role==='Médecin Généraliste').map(d=>({
+    allMGpm14State:docs.filter(d=>isMGRole(d.role)).map(d=>({
       ln:d.lastname, pm14P:d.pm14Priority, allowsPm14:d.allowedPosts&&d.allowedPosts.includes('pm14')
     })),
     assignments:{}
@@ -16899,7 +17118,7 @@ function generateAlgo(ptargets, genYear, genMonth){
         if(computeRepos(dk).has(doc.id)) return;
         // [2026-09-23] Poste demandé, ou premier poste LIBRE de la section demandée (actif, autorisé, non bloqué)
         const pid=prefCandidatePids(i.posteId,dk,doc).find(p=>{ const P=getPost(p);
-          return !!P&&postActiveOnDay(P,dk)&&!shifts[dk][p]&&doc.allowedPosts.includes(p)
+          return !!P&&postActiveOnDay(P,dk)&&!shifts[dk][p]&&peutPoste(doc,p)
             &&!hardIndispoBlocks(doc,p,dk)&&!unavailPostBlocks(doc,p,dk); });
         if(!pid) return; // créneau(x) déjà pris ou inaccessibles
         const post=getPost(pid);
@@ -16966,7 +17185,7 @@ function generateAlgo(ptargets, genYear, genMonth){
       const _feteEligible=(doc,pid,dk,_ignorePid)=>{
         const P=getPost(pid); if(!P) return false;
         if(!postActiveOnDay(P,dk)) return false;
-        if(!doc.allowedPosts.includes(pid)) return false;
+        if(!peutPoste(doc,pid)) return false;
         if(!isInContract(doc,dk)) return false;
         if(doc.specialCase) return false;
         if(Object.entries(shifts[dk]||{}).some(([_p,_id])=>_id===doc.id&&_p!==_ignorePid)) return false;
@@ -17295,7 +17514,7 @@ function generateAlgo(ptargets, genYear, genMonth){
       const underWEQuota=doc.specialCase?specialCaseUnderQuota(doc):(docWEMonth[doc.id]||0)<q.wePerMonth;
       return underWEQuota&&
         isInContract(doc,dk)&&
-        doc.allowedPosts.includes(pid)&&
+        peutPoste(doc,pid)&&
         underAnnualCap(doc,p,dk,0)&&
         !unavailDowBlocks(doc,pid,dk)&&
         !constraintsBlock(doc,pid,dk)&&
@@ -17408,7 +17627,7 @@ function generateAlgo(ptargets, genYear, genMonth){
         const assWeekOk=!isAssistantRole(doc.role)||((((docAssPostWeek[doc.id]||{})[wk]||{})[nightPid]||0)<2);
         return underQuota&&
           isInContract(doc,dk)&&
-          doc.allowedPosts.includes(nightPid)&&
+          peutPoste(doc,nightPid)&&
           underAnnualCap(doc,nightP,dk,0)&&
           !unavailDowBlocks(doc,nightPid,dk)&&
           !constraintsBlock(doc,nightPid,dk)&&
@@ -17512,11 +17731,11 @@ function generateAlgo(ptargets, genYear, genMonth){
            (((docAssPostWeek[doc.id]||{})[wk]||{})[s.nightPid]||0)<2);
         return underQuota&&
           isInContract(doc,s.dk)&&
-          doc.allowedPosts.includes(s.dayPid)&&doc.allowedPosts.includes(s.nightPid)&&
+          peutPoste(doc,s.dayPid)&&peutPoste(doc,s.nightPid)&&
           !docHasNoChain(doc,s.dayPid)&&
           // Plafond annuel dur sur les heures CUMULÉES de la paire (même
           // sémantique qu'underAnnualCap, qui ne connaît qu'un poste à la fois)
-          (doc.role==='Médecin Généraliste'||((yearHtd[doc.id]||0)+(docH[doc.id]||0)+hrs)<=(annualTarget(doc,gy)||0))&&
+          (isMGRole(doc.role)||((yearHtd[doc.id]||0)+(docH[doc.id]||0)+hrs)<=(annualTarget(doc,gy)||0))&&
           !unavailDowBlocks(doc,s.dayPid,s.dk)&&!unavailDowBlocks(doc,s.nightPid,s.dk)&&
           !constraintsBlock(doc,s.dayPid,s.dk)&&!constraintsBlock(doc,s.nightPid,s.dk)&&
           !gardeSpacingBlocks(doc,s.nightPid,s.dk)&&
@@ -17867,7 +18086,7 @@ function generateAlgo(ptargets, genYear, genMonth){
             const assReplacement=docs.filter(d=>
               isInContract(d,dk)&&
               (isABSwap?isAssistantRole(d.role):true)&&
-              d.allowedPosts.includes(abPid)&&
+              peutPoste(d,abPid)&&
               !unavailDowBlocks(d,abPid,dk)&&
               !constraintsBlock(d,abPid,dk)&&
               !gardeSpacingBlocks(d,abPid,dk)&&
@@ -17915,13 +18134,13 @@ function generateAlgo(ptargets, genYear, genMonth){
           if(unavailDowBlocks(doc,'pm14',dk)) return false;
           if(constraintsBlock(doc,'pm14',dk)) return false;
           if(gardeSpacingBlocks(doc,'pm14',dk)) return false;
-          if(doc.role==='Médecin Généraliste'){
+          if(isMGRole(doc.role)){
             const maxW=doc.pm14Priority?2:1;
             if((docGenPm14Week[doc.id][wk]||0)>=maxW){
               const anyUnder=docs.some(d2=>d2.id!==doc.id&&d2.allowedPosts.includes('pm14')
                 &&!indispos.some(i=>i.docId===d2.id&&dk>=i.start&&dk<=i.end)
                 &&!repos.has(d2.id)&&isInContract(d2,dk)
-                &&(d2.role==='Médecin Généraliste'?(docGenPm14Week[d2.id][wk]||0)<(d2.pm14Priority?2:1):(docPm14Month[d2.id]||0)<1));
+                &&(isMGRole(d2.role)?(docGenPm14Week[d2.id][wk]||0)<(d2.pm14Priority?2:1):(docPm14Month[d2.id]||0)<1));
               if(anyUnder) return false;
             }
           }
@@ -17970,7 +18189,7 @@ function generateAlgo(ptargets, genYear, genMonth){
           // Priorité 3 : parmi MG pm14Priority éligibles, le moins chargé ce mois (v12)
           let _p14MGPWinner=null;
           {
-            const _pm14MGCands=_pm14EligPre.filter(d=>d.role==='Médecin Généraliste'&&d.pm14Priority);
+            const _pm14MGCands=_pm14EligPre.filter(d=>isMGRole(d.role)&&d.pm14Priority);
             if(_pm14MGCands.length>0){
               _pm14MGCands.sort((a,b)=>{
                 const aM=(docMGPostMonth[a.id]||{})['pm14']||0;
@@ -17993,9 +18212,9 @@ function generateAlgo(ptargets, genYear, genMonth){
           shifts[dk]['pm14']=_chPm14.id;
           docH[_chPm14.id]=(docH[_chPm14.id]||0)+(postHours(_pm14PostPre,dk)||0);
           docDays[_chPm14.id].add(dk);
-          if(_chPm14.role==='Médecin Généraliste') docGenPm14Week[_chPm14.id][wk]=(docGenPm14Week[_chPm14.id][wk]||0)+1;
-          if(_chPm14.role==='Médecin Généraliste') docMGPostMonth[_chPm14.id]['pm14']=(docMGPostMonth[_chPm14.id]['pm14']||0)+1;
-          if(_chPm14.role==='Médecin Généraliste'&&_chPm14.pm14Priority) yearPm14MG[_chPm14.id]=(yearPm14MG[_chPm14.id]||0)+1;
+          if(isMGRole(_chPm14.role)) docGenPm14Week[_chPm14.id][wk]=(docGenPm14Week[_chPm14.id][wk]||0)+1;
+          if(isMGRole(_chPm14.role)) docMGPostMonth[_chPm14.id]['pm14']=(docMGPostMonth[_chPm14.id]['pm14']||0)+1;
+          if(isMGRole(_chPm14.role)&&_chPm14.pm14Priority) yearPm14MG[_chPm14.id]=(yearPm14MG[_chPm14.id]||0)+1;
           if(isAssistantRole(_chPm14.role)) docPm14Month[_chPm14.id]=(docPm14Month[_chPm14.id]||0)+1;
           if(isAssistantRole(_chPm14.role)){
             if(!docAssPostWeek[_chPm14.id][wk]) docAssPostWeek[_chPm14.id][wk]={};
@@ -18070,7 +18289,7 @@ function generateAlgo(ptargets, genYear, genMonth){
           for(const pid of orderedPids){
             const p=getPost(pid);
             if(!p||!postActiveOnDay(p,dk)) continue;
-            if(!alwaysDoc.allowedPosts.includes(pid)) continue;
+            if(!peutPoste(alwaysDoc,pid)) continue;
             if(shifts[dk][pid]) continue;
             if(unavailDowBlocks(alwaysDoc,pid,dk)) continue;
             if(constraintsBlock(alwaysDoc,pid,dk)) continue;
@@ -18121,7 +18340,7 @@ function generateAlgo(ptargets, genYear, genMonth){
             if(!rule.dowFilter.includes(dw)) return;
           }
           const nuitPids=(rule.posts||['coord-n','smur-n','satmu-n'])
-            .filter(pid=>!shifts[dk][pid]&&nightDoc.allowedPosts.includes(pid))
+            .filter(pid=>!shifts[dk][pid]&&peutPoste(nightDoc,pid))
             .filter(pid=>{const p=getPost(pid);return p&&postActiveOnDay(p,dk);})
             .sort((a,b)=>{
               const cA=Object.keys(shifts).filter(d=>(shifts[d]||{})[a]===nightDoc.id).length;
@@ -18184,7 +18403,7 @@ function generateAlgo(ptargets, genYear, genMonth){
             if(_q.wePerMonth){ weRules=[{count:_q.wePerMonth, posts:['we-coord','we-smur-sat','we-satmu']}]; saturdayOnly=true; }
           }
           if(!weRules.length){
-            const _eligibleWE=_gardeWEPidsAll.filter(pid=>weDoc.allowedPosts.includes(pid));
+            const _eligibleWE=_gardeWEPidsAll.filter(pid=>peutPoste(weDoc,pid));
             if(_eligibleWE.length===1){
               const _q2=gardeQuotaMonth(weDoc,gy,gm);
               if(_q2.wePerMonth) weRules=[{count:_q2.wePerMonth, posts:_eligibleWE}];
@@ -18226,7 +18445,7 @@ function generateAlgo(ptargets, genYear, genMonth){
           // traité comme un samedi) — un vrai samedi ne heurte jamais unavailDow, mais un
           // férié qui tombe un jour normalement exclu pour ce médecin, si. Donc vérifier
           // explicitement, contrairement à la génération WE normale qui s'en dispensait.
-          const pid=weSatPids.find(p2=>weDoc.allowedPosts.includes(p2)&&!gardeSpacingBlocks(weDoc,p2,dk)&&!unavailDowBlocks(weDoc,p2,dk)&&!constraintsBlock(weDoc,p2,dk));
+          const pid=weSatPids.find(p2=>peutPoste(weDoc,p2)&&!gardeSpacingBlocks(weDoc,p2,dk)&&!unavailDowBlocks(weDoc,p2,dk)&&!constraintsBlock(weDoc,p2,dk));
           if(!pid) return;
           const p=getPost(pid);
           // TEST (2026-07-06) : plafond dur annuel, même pour we_saturday_mandatory.
@@ -18310,7 +18529,7 @@ function generateAlgo(ptargets, genYear, genMonth){
             if(!window[ruleCountKey]) window[ruleCountKey]={};
             const thisMonthCount=(window[ruleCountKey][mpmDoc.id]||0);
             if(thisMonthCount>=(rule.count||1)) return;
-            if(!mpmDoc.allowedPosts.includes(mandPid)) return;
+            if(!peutPoste(mpmDoc,mandPid)) return;
             if(repos.has(mpmDoc.id)) return;
             if(indispos.some(i=>i.docId===mpmDoc.id&&dk>=i.start&&dk<=i.end)) return;
             // override_unavail : ignorer l'indispo jour si règle présente pour ce poste
@@ -18337,7 +18556,7 @@ function generateAlgo(ptargets, genYear, genMonth){
             linkedRules.forEach(lr=>{
               const linkedPost=getPost(lr.linkedPost);
               if(!linkedPost||shifts[dk][lr.linkedPost]) return;
-              if(!mpmDoc.allowedPosts.includes(lr.linkedPost)) return;
+              if(!peutPoste(mpmDoc,lr.linkedPost)) return;
               const skipIfUnavail=lr.condition==='if_not_unavail'&&isUnavailDow(mpmDoc,dk);
               if(skipIfUnavail) return;
               // TEST (2026-07-06) : plafond dur annuel, même pour le poste lié automatique.
@@ -18580,7 +18799,7 @@ function generateAlgo(ptargets, genYear, genMonth){
             return t+(docDoublPerPost[docId]?docDoublPerPost[docId][post.id]||0:0);
           };
 
-          const isEligible=doc=>(isAssistantRole(doc.role)||doc.doublureEligible)&&doc.allowedPosts.includes(post.id);
+          const isEligible=doc=>(isAssistantRole(doc.role)||doc.doublureEligible)&&peutPoste(doc,post.id);
           const prevDk=(()=>{const dt=new Date(dk+'T12:00:00');dt.setDate(dt.getDate()-1);return dt.toISOString().slice(0,10);})();
 
           const priorityCandidates=docs.filter(doc=>{
@@ -18664,7 +18883,7 @@ function generateAlgo(ptargets, genYear, genMonth){
             return h;
           };
           const eligDU=docs.filter(doc=>{
-            if(!doc.allowedPosts.includes(post.id)) return false;
+            if(!peutPoste(doc,post.id)) return false;
             if(!isInContract(doc,dk)) return false;
             if(!underAnnualCap(doc,post)) return false;
             if(indispos.some(i=>i.docId===doc.id&&dk>=i.start&&dk<=i.end&&i.type!=='pref'&&i.type!=='unavail_post')) return false;
@@ -18737,13 +18956,13 @@ function generateAlgo(ptargets, genYear, genMonth){
             // [2026-10-17] Règle de fiche « max N/mois » (ex. DABBOUR : pm14 max 4/mois) : ce gestionnaire dédié l'ignorait, d'où un 5e pm14
             // posé puis retiré en fin de génération par maxPostRuleSanitize, qui laissait le poste VIDE (22/03 et 24/03 en T1 2027).
             if(docOverMonthCap(doc,'pm14',dk)) return false;
-            if(doc.role==='Médecin Généraliste'){
+            if(isMGRole(doc.role)){
               const maxW=doc.pm14Priority?2:1;
               if((docGenPm14Week[doc.id][wk]||0)>=maxW){
                 const anyUnder=docs.some(d2=>d2.id!==doc.id&&d2.allowedPosts.includes('pm14')
                   &&!indispos.some(i=>i.docId===d2.id&&dk>=i.start&&dk<=i.end)
                   &&!repos.has(d2.id)&&isInContract(d2,dk)
-                  &&(d2.role==='Médecin Généraliste'?(docGenPm14Week[d2.id][wk]||0)<(d2.pm14Priority?2:1):(docPm14Month[d2.id]||0)<1));
+                  &&(isMGRole(d2.role)?(docGenPm14Week[d2.id][wk]||0)<(d2.pm14Priority?2:1):(docPm14Month[d2.id]||0)<1));
                 if(anyUnder) return false;
               }
             }
@@ -18766,8 +18985,8 @@ function generateAlgo(ptargets, genYear, genMonth){
             const bM=mandatoryPm14Dow[b.id]===dowOf(dk);
             if(aM!==bM) return aM?-1:1;
             // 3. MG pm14Priority en premier
-            const aMGP=a.role==='Médecin Généraliste'&&!!a.pm14Priority;
-            const bMGP=b.role==='Médecin Généraliste'&&!!b.pm14Priority;
+            const aMGP=isMGRole(a.role)&&!!a.pm14Priority;
+            const bMGP=isMGRole(b.role)&&!!b.pm14Priority;
             if(aMGP!==bMGP) return aMGP?-1:1;
             // 4. Parmi MG pm14Priority : équilibre mensuel (moins de pm14 ce mois → prioritaire)
             if(aMGP&&bMGP){
@@ -18775,7 +18994,7 @@ function generateAlgo(ptargets, genYear, genMonth){
               if(aC!==bC) return aC-bC;
             }
             // 5. MG avant assistants
-            const aMG=a.role==='Médecin Généraliste', bMG=b.role==='Médecin Généraliste';
+            const aMG=isMGRole(a.role), bMG=isMGRole(b.role);
             if(aMG!==bMG) return aMG?-1:1;
             // 6. Ratio heures/cible mensuelle
             const tA=monthlyTarget[a.id]||1, tB=monthlyTarget[b.id]||1;
@@ -18785,8 +19004,8 @@ function generateAlgo(ptargets, genYear, genMonth){
           shifts[dk]['pm14']=ch.id;
           docH[ch.id]=(docH[ch.id]||0)+(postHours(post,dk)||0);
           docDays[ch.id].add(dk);
-          if(ch.role==='Médecin Généraliste') docGenPm14Week[ch.id][wk]=(docGenPm14Week[ch.id][wk]||0)+1;
-          if(ch.role==='Médecin Généraliste') docMGPostMonth[ch.id]['pm14']=(docMGPostMonth[ch.id]['pm14']||0)+1;
+          if(isMGRole(ch.role)) docGenPm14Week[ch.id][wk]=(docGenPm14Week[ch.id][wk]||0)+1;
+          if(isMGRole(ch.role)) docMGPostMonth[ch.id]['pm14']=(docMGPostMonth[ch.id]['pm14']||0)+1;
           if(isAssistantRole(ch.role)) docPm14Month[ch.id]=(docPm14Month[ch.id]||0)+1;
           if(isAssistantRole(ch.role)){
             if(!docAssPostWeek[ch.id][wk]) docAssPostWeek[ch.id][wk]={};
@@ -18804,7 +19023,7 @@ function generateAlgo(ptargets, genYear, genMonth){
         // l'appel de secours juste après la fermeture de cette fonction.
         function _isEligibleForAssignment(doc,_relaxAnnualCap,_relaxSpacing,_skipFete){
           if(!isInContract(doc,dk)) return false;
-          if(!doc.allowedPosts.includes(post.id)) return false;
+          if(!peutPoste(doc,post.id)) return false;
           // [FIX 2026-07-09] Réservation préférence validée : un médecin ayant une
           // préférence de poste pour CE jour ne doit pas être "consommé" sur un autre
           // poste avant que son poste préféré n'ait été décidé — sinon la préférence
@@ -18818,7 +19037,7 @@ function generateAlgo(ptargets, genYear, genMonth){
             if(docPrefEntries.length&&!docPrefEntries.some(i=>prefMatchesPost(i.posteId,post.id))){
               const reservedFor=posts.find(p=>
                 p.id!==post.id&&postActiveOnDay(p,dk)&&!shifts[dk][p.id]&&
-                doc.allowedPosts.includes(p.id)&&
+                peutPoste(doc,p.id)&&
                 docPrefEntries.some(i=>prefMatchesPost(i.posteId,p.id))
               );
               if(reservedFor) return false;
@@ -18829,7 +19048,7 @@ function generateAlgo(ptargets, genYear, genMonth){
           // qu'un autre candidat sans ce conflit existe (jamais de poste vide pour autant).
           if(we&&weGardeReservedElsewhere(doc,post.id,dk)){
             const altExists=docs.some(d2=>
-              d2.id!==doc.id&&isInContract(d2,dk)&&d2.allowedPosts.includes(post.id)&&
+              d2.id!==doc.id&&isInContract(d2,dk)&&peutPoste(d2,post.id)&&
               !indispos.some(i=>i.docId===d2.id&&dk>=i.start&&dk<=i.end&&i.type!=='pref'&&i.type!=='unavail_post')&&
               !repos.has(d2.id)&&!weGardeReservedElsewhere(d2,post.id,dk)
             );
@@ -18927,14 +19146,14 @@ function generateAlgo(ptargets, genYear, genMonth){
             const canChainNow=d=>{
               const q=gardeQuotaMonth(d,gy,gm);
               const underQuota=d.specialCase?specialCaseUnderQuota(d):(docWDMonth[d.id]||0)<q.wdPerMonth;
-              return d.allowedPosts.includes(post.chain)&&underQuota&&
+              return peutPoste(d,post.chain)&&underQuota&&
                 !reposConflictsFuture(d,dk,_cpPostChain)&&!nightOnUnavailBlocks(d,post.chain,dk)&&
                 !gardeSpacingBlocks(d,post.chain,dk)&&
                 !forbidPostDowBlocks(d,post.chain,dk); // [FIX 2026-07-29] exclusion datée sur la garde de nuit chaînée
             };
             if(!canChainNow(doc)){
               const someoneCanChain=docs.some(d2=>
-                d2.id!==doc.id&&isInContract(d2,dk)&&d2.allowedPosts.includes(post.id)&&
+                d2.id!==doc.id&&isInContract(d2,dk)&&peutPoste(d2,post.id)&&
                 !(post.id==='b'&&!d2.allowedPosts.includes('smur-n'))&&
                 !indispos.some(i=>i.docId===d2.id&&dk>=i.start&&dk<=i.end&&i.type!=='pref'&&i.type!=='unavail_post')&&
                 !repos.has(d2.id)&&canChainNow(d2)
@@ -18950,7 +19169,7 @@ function generateAlgo(ptargets, genYear, genMonth){
             const _postTriggersRepos2=post.repos||(post.chain&&getPost(post.chain)&&getPost(post.chain).repos);
             if(_postTriggersRepos2&&_nextDayPrefDocIds.has(doc.id)){
               const alternativeExists=docs.some(d2=>
-                d2.id!==doc.id&&isInContract(d2,dk)&&d2.allowedPosts.includes(post.id)&&
+                d2.id!==doc.id&&isInContract(d2,dk)&&peutPoste(d2,post.id)&&
                 !(post.id==='b'&&!d2.allowedPosts.includes('smur-n'))&&
                 !indispos.some(i=>i.docId===d2.id&&dk>=i.start&&dk<=i.end&&i.type!=='pref'&&i.type!=='unavail_post')&&
                 !repos.has(d2.id)&&!_nextDayPrefDocIds.has(d2.id)
@@ -18983,7 +19202,7 @@ function generateAlgo(ptargets, genYear, genMonth){
               // (ex: LABOULLE le 27/07) alors que CERFONTAINE/LIEGEOIS (déjà sur
               // doub-coord/d) suffisaient à faire croire qu'un toléré était disponible.
               const toleratedExists=docs.some(d2=>
-                d2.id!==doc.id&&isInContract(d2,dk)&&d2.allowedPosts.includes(post.id)&&
+                d2.id!==doc.id&&isInContract(d2,dk)&&peutPoste(d2,post.id)&&
                 !indispos.some(i=>i.docId===d2.id&&dk>=i.start&&dk<=i.end&&i.type!=='pref'&&i.type!=='unavail_post')&&
                 !repos.has(d2.id)&&isTolerated(d2)&&passesGardeQuota(d2)&&
                 !Object.values(shifts[dk]||{}).includes(d2.id)
@@ -19153,7 +19372,7 @@ function generateAlgo(ptargets, genYear, genMonth){
               const _weDoubSat=isSat(dk)?dk:(isSun(dk)?prevDK(dk):null);
               const _weDoubSun=isSun(dk)?dk:(isSat(dk)?(()=>{const _d=new Date(dk+'T12:00:00');_d.setDate(_d.getDate()+1);return _d.toISOString().slice(0,10);})():null);
               const othersUnder=docs.some(d2=>d2.id!==doc.id
-                &&d2.allowedPosts.includes(post.id)
+                &&peutPoste(d2,post.id)
                 &&!indispos.some(i=>i.docId===d2.id&&dk>=i.start&&dk<=i.end)
                 &&!repos.has(d2.id)
                 &&(docWeDoublMonth[d2.id]||0)<1
@@ -19212,7 +19431,7 @@ function generateAlgo(ptargets, genYear, genMonth){
           // Max 2 U3/semaine pour PH (Biémar exempté — ratio 50/50 géré séparément)
           if(isU3Post(post.id)&&isPHDoc(doc)&&!doc.biemar&&(docU3Week[doc.id][wk]||0)>=2){
             // Vérifier si un autre médecin sous quota est disponible
-            const anyUnder=docs.some(d2=>d2.id!==doc.id&&d2.allowedPosts.includes(post.id)
+            const anyUnder=docs.some(d2=>d2.id!==doc.id&&peutPoste(d2,post.id)
               &&!indispos.some(i=>i.docId===d2.id&&dk>=i.start&&dk<=i.end)
               &&!repos.has(d2.id)&&(docU3Week[d2.id][wk]||0)<2);
             if(anyUnder) return false;
@@ -19223,7 +19442,7 @@ function generateAlgo(ptargets, genYear, genMonth){
           // Max 3 U3 / semaine pour les assistants (contrainte souple)
           if(isU3Post(post.id)&&isAssistantRole(doc.role)&&(docU3Week[doc.id][wk]||0)>=3) return false;
           // Médecin Généraliste : postes de jour + pm14 + we-e uniquement
-          if(doc.role==='Médecin Généraliste'){
+          if(isMGRole(doc.role)){
             if(isGardePost(post)&&post.id!=='pm14'&&post.id!=='we-e') return false;
             if(post.id==='pm14'){
               // pm14Priority (ex: DABBOUR, RAMLI ≥32h) : max 2 pm14/semaine ; autres MG : max 1/semaine
@@ -19233,14 +19452,14 @@ function generateAlgo(ptargets, genYear, genMonth){
                 const anyUnder=docs.some(d2=>d2.id!==doc.id&&d2.allowedPosts.includes('pm14')
                   &&!indispos.some(i=>i.docId===d2.id&&dk>=i.start&&dk<=i.end)
                   &&!repos.has(d2.id)
-                  &&(d2.role==='Médecin Généraliste'?(docGenPm14Week[d2.id][wk]||0)<(d2.pm14Priority?2:1):
+                  &&(isMGRole(d2.role)?(docGenPm14Week[d2.id][wk]||0)<(d2.pm14Priority?2:1):
                      (docPm14Month[d2.id]||0)<1));
                 if(anyUnder) return false;
               }
             }
           }
           // WE-E : réservé exclusivement aux Médecin Généraliste
-          if(post.id==='we-e'&&doc.role!=='Médecin Généraliste') return false;
+          if(post.id==='we-e'&&!isMGRole(doc.role)) return false;
           // Vanstechelman : max 2 WE-E/mois
           if(post.id==='we-e'&&doc.lastname==='VANSTECHELMAN'&&(docWeEMonth[doc.id]||0)>=2) return false;
 
@@ -19323,7 +19542,7 @@ function generateAlgo(ptargets, genYear, genMonth){
             if(doc.specialCase&&!specialCaseUnderQuota(doc)) return false;
             else if(!doc.specialCase&&!isDoublurePost(post.id)&&(docWEMonth[doc.id]||0)>=quota.wePerMonth){
               const othersUnderWE=docs.some(d2=>d2.id!==doc.id
-                &&d2.allowedPosts.includes(post.id)
+                &&peutPoste(d2,post.id)
                 &&isInContract(d2,dk)
                 &&!indispos.some(i=>i.docId===d2.id&&dk>=i.start&&dk<=i.end&&i.type!=='pref'&&i.type!=='unavail_post')
                 &&!repos.has(d2.id)
@@ -19482,7 +19701,7 @@ function generateAlgo(ptargets, genYear, genMonth){
             const altCandidates2=docs.filter(alt=>
               alt.id!==cand.id&&
               isInContract(alt,conflictDk2)&&
-              alt.allowedPosts.includes(conflictPid2)&&
+              peutPoste(alt,conflictPid2)&&
               !Object.values(shifts[conflictDk2]||{}).includes(alt.id)&&
               !hardIndispoBlocks(alt,conflictPid2,conflictDk2)&&
               !conflictRepos2.has(alt.id)&&
@@ -19562,12 +19781,25 @@ function generateAlgo(ptargets, genYear, genMonth){
               const annCap=underAnnualCap(doc,post,dk,0);
               const quota=gardeQuotaMonth(doc,gy,gm);
               const weMonthQuota=!doc.specialCase&&!isDoublurePost(post.id)&&post.optional&&(docWEMonth[doc.id]||0)>=quota.wePerMonth;
-              const allowedPosts=doc.allowedPosts.includes(post.id);
+              const allowedPosts=peutPoste(doc,post.id);
               const inContract=isInContract(doc,dk);
               const reposBlock=repos.has(doc.id);
               return {nm,allowedPosts,inContract,reposBlock,hasWeGarde,hasDoublureThisWE,reservedElsewhere,mondayIndispo,monDK,annCap,weMonthQuota};
             });
             window._e6bTrace.push({step:'WE-reasons',dk,postId:post.id,reasons});
+          }
+        }
+
+        // [2026-12-02 TRIPLE-ZERO] Poste servi par grade (POSTE_GRADES) : seuls les candidats du meilleur rang présent restent
+        // (ex. 2x TARD : un généraliste seulement si aucun triple zéro ne peut le prendre, un assistant en tout dernier recours).
+        // Les grades sans droit sont déjà écartés par peutPoste(). Charge de chacun pour l'équilibre du trimestre (tri plus bas).
+        let _gpLoad=null;
+        if(POSTE_GRADES[post.id]&&eligible.length){
+          const _rgs=eligible.map(d=>posteGradeRang(d,post.id)).filter(r=>r>=0);
+          if(_rgs.length){ const _best=Math.min(..._rgs); eligible=eligible.filter(d=>posteGradeRang(d,post.id)===_best); }
+          if(POSTE_GRADES[post.id].equilibre){
+            const _jq=gradePosteJoursTrim(post.id,gy,Math.floor(gm/3)*3);
+            _gpLoad=new Map(eligible.map(d=>{ const w=gradePostePoids(d,post.id,_jq); return [d.id,w>0?gradePosteCompte(d.id,post.id,_jq)/w:Infinity]; }));
           }
         }
 
@@ -19608,7 +19840,7 @@ function generateAlgo(ptargets, genYear, genMonth){
           if(_fNight) eligible=fridayClashFilter(eligible,dk,'night',_fPrefHere);
           else if(post.id==='pm14'||post.id==='pm16') eligible=fridayClashFilter(eligible,dk,'soir',_fPrefHere);
           if(_fNight) eligible=fridayNightFilter(eligible,dk,
-            d=>d.allowedPosts.includes(_fNight)&&!(post.id!==_fNight&&docHasNoChain(d,post.id)),
+            d=>peutPoste(d,_fNight)&&!(post.id!==_fNight&&docHasNoChain(d,post.id)),
             d=>indispos.some(i=>i.docId===d.id&&i.type==='pref'&&i.start===dk&&prefMatchesPost(i.posteId,post.id)));
         }
         eligible.sort((a,b)=>{
@@ -19661,6 +19893,8 @@ function generateAlgo(ptargets, genYear, genMonth){
           const aWantsOther=!aPref&&indispos.some(i=>i.docId==a.id&&i.type==='pref'&&i.start===dk&&i.posteId&&!prefMatchesPost(i.posteId,post.id)&&posts.some(p=>prefMatchesPost(i.posteId,p.id)));
           const bWantsOther=!bPref&&indispos.some(i=>i.docId==b.id&&i.type==='pref'&&i.start===dk&&i.posteId&&!prefMatchesPost(i.posteId,post.id)&&posts.some(p=>prefMatchesPost(i.posteId,p.id)));
           if(aWantsOther!==bWantsOther) return aWantsOther?1:-1;
+          // [2026-12-02 TRIPLE-ZERO] Équilibre du trimestre entre médecins du même rang (POSTE_GRADES) : le moins chargé d'abord
+          if(_gpLoad){ const la=_gpLoad.get(a.id), lb=_gpLoad.get(b.id); if(la!=null&&lb!=null&&Math.abs(la-lb)>1e-9) return la-lb; }
           // 🔮 Déprioritiser pour un poste déclenchant un repos J+1 si le médecin a une
           // demande de poste explicite le lendemain (évite de lui bloquer sa préférence
           // en le mettant de garde la veille sans le savoir). Compte aussi le cas où le
@@ -19752,8 +19986,8 @@ function generateAlgo(ptargets, genYear, genMonth){
             const aMandatory=mandatoryPm14Dow[a.id]===dowOf(dk);
             const bMandatory=mandatoryPm14Dow[b.id]===dowOf(dk);
             if(aMandatory!==bMandatory) return aMandatory?-1:1;
-            const aIsMG=a.role==='Médecin Généraliste';
-            const bIsMG=b.role==='Médecin Généraliste';
+            const aIsMG=isMGRole(a.role);
+            const bIsMG=isMGRole(b.role);
             if(aIsMG!==bIsMG) return aIsMG?-1:1;
             // Parmi les MG : médecins avec pm14Priority:true en priorité (ex: DABBOUR, RAMLI)
             if(aIsMG&&bIsMG){
@@ -19763,7 +19997,7 @@ function generateAlgo(ptargets, genYear, genMonth){
           // ── Équilibre mensuel par poste pour MG (DABBOUR, RAMLI, etc.) ──────────────
           // Pour U3-2 à U3-5, pm14, WE-E : préférer le MG ayant le moins de fois ce poste ce mois
           // (neutralise le biais du ratio heures/cible quand les cibles sont différentes)
-          if(a.role==='Médecin Généraliste'&&b.role==='Médecin Généraliste'){
+          if(isMGRole(a.role)&&isMGRole(b.role)){
             const MG_BAL=['u3-2','u3-3','u3-4','u3-5','pm14','we-e'];
             if(MG_BAL.includes(post.id)){
               const aC=docMGPostMonth[a.id][post.id]||0;
@@ -19954,8 +20188,8 @@ function generateAlgo(ptargets, genYear, genMonth){
           }
           // we-e: Médecin Généraliste en premier, équilibré
           if(isWeE){
-            const aIsGen=(a.role==='Médecin Généraliste')?0:1;
-            const bIsGen=(b.role==='Médecin Généraliste')?0:1;
+            const aIsGen=(isMGRole(a.role))?0:1;
+            const bIsGen=(isMGRole(b.role))?0:1;
             if(aIsGen!==bIsGen) return aIsGen-bIsGen;
             // Raynal : prioritaire sur WE-E si quota mensuel (1×/mois) non atteint
             const aIsRaynal=a.raynalWeEPriority, bIsRaynal=b.raynalWeEPriority;
@@ -20162,14 +20396,14 @@ function generateAlgo(ptargets, genYear, genMonth){
         // ── Post-sort : équilibre MG par poste (pm14, WE-E, U3-2 à U3-5) ──────────────
         // Même logique pour WE-E et U3
         if(['we-e','u3-2','u3-3','u3-4','u3-5'].includes(post.id)){
-          const mgBal=eligible.filter(d=>d.role==='Médecin Généraliste');
+          const mgBal=eligible.filter(d=>isMGRole(d.role));
           if(mgBal.length>=2){
             const leader=mgBal.reduce((best,d)=>(docMGPostMonth[d.id][post.id]||0)<(docMGPostMonth[best.id][post.id]||0)?d:best, mgBal[0]);
             // [2026-10-14] Le leader ne prend plus la tête de liste devant TOUS les candidats : il n'échange sa
             // place qu'avec le premier MG déjà classé. L'équilibre reste interne aux MG, mais MG / PH / assistants
             // sont départagés par le tri (équité d'heures), au lieu de laisser les MG rafler U3-2→U3-5 (≈ 70 %
             // des postes en T1 2027, contre ≈ 35 % dans le planning d'Adeline d'oct.-nov.).
-            const firstMg=eligible.find(d=>d.role==='Médecin Généraliste');
+            const firstMg=eligible.find(d=>isMGRole(d.role));
             const i1=eligible.indexOf(leader), i0=eligible.indexOf(firstMg);
             if(firstMg&&i0>=0&&i1>i0){ eligible[i0]=leader; eligible[i1]=firstMg; }
           }
@@ -20180,7 +20414,7 @@ function generateAlgo(ptargets, genYear, genMonth){
         // On force l'alternance APRÈS le sort : si le premier éligible n'est pas le MG
         // avec le moins de pm14 ce mois, on le remonte en tête.
         if(post.id==='pm14'){
-          const mgPm14=eligible.filter(d=>d.pm14Priority&&d.role==='Médecin Généraliste');
+          const mgPm14=eligible.filter(d=>d.pm14Priority&&isMGRole(d.role));
           if(mgPm14.length>=2){
             // Ne pas forcer si le premier a un jour obligatoire (SCHOFFENIELS/THEIS/VANSTECHELMAN)
             const firstIsMandatory=eligible[0]&&mandatoryPm14Dow[eligible[0].id]===dowOf(dk);
@@ -20224,8 +20458,8 @@ function generateAlgo(ptargets, genYear, genMonth){
             if(!docAssPostWeek[ch.id][wk]) docAssPostWeek[ch.id][wk]={};
             docAssPostWeek[ch.id][wk][post.id]=(docAssPostWeek[ch.id][wk][post.id]||0)+1;
           }
-          if(post.id==='pm14'&&ch.role==='Médecin Généraliste') docGenPm14Week[ch.id][wk]=(docGenPm14Week[ch.id][wk]||0)+1;
-          if(ch.role==='Médecin Généraliste'&&['u3-2','u3-3','u3-4','u3-5','pm14','we-e'].includes(post.id))
+          if(post.id==='pm14'&&isMGRole(ch.role)) docGenPm14Week[ch.id][wk]=(docGenPm14Week[ch.id][wk]||0)+1;
+          if(isMGRole(ch.role)&&['u3-2','u3-3','u3-4','u3-5','pm14','we-e'].includes(post.id))
             docMGPostMonth[ch.id][post.id]=(docMGPostMonth[ch.id][post.id]||0)+1;
           if(post.id==='pm16') docPm16Month[ch.id]=(docPm16Month[ch.id]||0)+1;
           if(post.id==='admin') docAdminWeek[ch.id][wk]=(docAdminWeek[ch.id][wk]||0)+1;
@@ -20272,7 +20506,7 @@ function generateAlgo(ptargets, genYear, genMonth){
             const chainAssignedDoc=shifts[dk][post.chain]?docs.find(x=>x.id===shifts[dk][post.chain]):null;
             const cpPost=getPost(post.chain);
             if(!chainAssignedDoc||!isAssistantRole(chainAssignedDoc.role)){
-              if(ch.allowedPosts.includes(post.chain)&&_chainUnderQuota(ch)&&!gardeSpacingBlocks(ch,post.chain,dk)){
+              if(peutPoste(ch,post.chain)&&_chainUnderQuota(ch)&&!gardeSpacingBlocks(ch,post.chain,dk)){
                 // Vérifier max 1 garde nuit/semaine via docGardesWeek
                 const gardeWkBlocked=isNuitSemPost(post.chain)&&(docGardesWeek[ch.id][wk]||0)>=1;
                 if(!gardeWkBlocked){
@@ -20288,7 +20522,7 @@ function generateAlgo(ptargets, genYear, genMonth){
                   // Chaînage bloqué → chercher un autre médecin pour le poste de nuit
                   const chainFallback=docs.filter(d=>
                     isInContract(d,dk)&&d.id!==ch.id&&
-                    d.allowedPosts.includes(post.chain)&&
+                    peutPoste(d,post.chain)&&
                     !repos.has(d.id)&&
                     !indispos.some(i=>i.docId===d.id&&dk>=i.start&&dk<=i.end)&&
                     !unavailDowBlocks(d,post.chain,dk)&&
@@ -20315,7 +20549,7 @@ function generateAlgo(ptargets, genYear, genMonth){
                 const alreadyToday=Object.values(shifts[dk]).filter(did=>did&&did!==ch.id);
                 const fallback=docs.filter(d=>
                   isInContract(d,dk)&&alreadyToday.includes(d.id)&&
-                  d.allowedPosts.includes(post.chain)&&
+                  peutPoste(d,post.chain)&&
                   !repos.has(d.id)&&
                   !indispos.some(i=>i.docId===d.id&&dk>=i.start&&dk<=i.end)&&
                   !unavailDowBlocks(d,post.chain,dk)&&
@@ -20341,7 +20575,7 @@ function generateAlgo(ptargets, genYear, genMonth){
           // bas puisque Admin ne déclenche par défaut aucun chaînage.
           if(post.id==='admin'&&!we){
             const nightCandidates=['coord-n','satmu-n','smur-n'].filter(npid=>
-              ch.allowedPosts.includes(npid)&&!shifts[dk][npid]&&
+              peutPoste(ch,npid)&&!shifts[dk][npid]&&
               !nightOnUnavailBlocks(ch,npid,dk)&&
               !reposConflictsFuture(ch,dk,getPost(npid))&&
               !(SPECIAL_DATES_POSTS.includes(npid)&&specialDateExcludedDocs(dk).has(ch.id))&&
@@ -20543,7 +20777,7 @@ function generateAlgo(ptargets, genYear, genMonth){
   function canPlace(doc, pid, dk, repos){
     const post=getPost(pid);
     if(!post||!postActiveOnDay(post,dk)) return false;
-    if(!doc.allowedPosts.includes(pid)) return false;
+    if(!peutPoste(doc,pid)) return false;
     if(!isInContract(doc,dk)) return false;
     if(repos.has(doc.id)) return false;
     if(hardIndispoBlocks(doc,pid,dk)) return false;
@@ -20655,7 +20889,7 @@ function generateAlgo(ptargets, genYear, genMonth){
     const cpPost=getPost(post.chain);
     const q=gardeQuotaMonth(doc,gy,gm);
     const underQuota=doc.specialCase?specialCaseUnderQuota(doc):(docWDMonth[doc.id]||0)<q.wdPerMonth;
-    const canChain=doc.allowedPosts.includes(post.chain)&&underQuota&&
+    const canChain=peutPoste(doc,post.chain)&&underQuota&&
       !reposConflictsFuture(doc,dk,cpPost)&&!nightOnUnavailBlocks(doc,post.chain,dk)&&
       !gardeSpacingBlocks(doc,post.chain,dk);
     return canChain?0:1;
@@ -20682,7 +20916,7 @@ function generateAlgo(ptargets, genYear, genMonth){
         const isFriDk=new Date(dk+'T12:00:00').getDay()===5;
         const addDaysFwd=n=>{const d2=new Date(dk+'T12:00:00');d2.setDate(d2.getDate()+n);return d2.toISOString().slice(0,10);};
         const passesHardChecks=doc=>
-          doc.allowedPosts.includes(tgtPid)&&
+          peutPoste(doc,tgtPid)&&
           isInContract(doc,dk)&&
           !repos.has(doc.id)&&
           !hardIndispoBlocks(doc,tgtPid,dk)&&
@@ -20727,7 +20961,7 @@ function generateAlgo(ptargets, genYear, genMonth){
           const repl=docs.filter(alt=>
             alt.id!==ch.id&&
             isInContract(alt,conflictDk)&&
-            alt.allowedPosts.includes(conflictPid)&&
+            peutPoste(alt,conflictPid)&&
             !Object.values(shifts[conflictDk]||{}).includes(alt.id)&&
             !hardIndispoBlocks(alt,conflictPid,conflictDk)&&
             !conflictRepos.has(alt.id)&&
@@ -20905,7 +21139,7 @@ function generateAlgo(ptargets, genYear, genMonth){
         const isFriDk=dowOf(dk)===5;
         const addDaysFwd=n=>{const dt=new Date(dk+'T12:00:00');dt.setDate(dt.getDate()+n);return dt.toISOString().slice(0,10);};
         const passesHardChecks=doc=>
-          doc.allowedPosts.includes(tgtPid)&&
+          peutPoste(doc,tgtPid)&&
           isInContract(doc,dk)&&
           !repos.has(doc.id)&&
           !Object.values(shifts[dk]||{}).includes(doc.id)&&
@@ -20944,7 +21178,7 @@ function generateAlgo(ptargets, genYear, genMonth){
           const repl=docs.filter(alt=>
             alt.id!==ch.id&&
             isInContract(alt,conflictDk)&&
-            alt.allowedPosts.includes(conflictPid)&&
+            peutPoste(alt,conflictPid)&&
             !Object.values(shifts[conflictDk]||{}).includes(alt.id)&&
             !hardIndispoBlocks(alt,conflictPid,conflictDk)&&
             !conflictRepos.has(alt.id)&&
@@ -21078,7 +21312,7 @@ function generateAlgo(ptargets, genYear, genMonth){
     }
     const blockedCandidates=docs.filter(doc=>
       isInContract(doc,dk)&&
-      doc.allowedPosts.includes(tgtPid)&&
+      peutPoste(doc,tgtPid)&&
       !Object.values(shifts[dk]||{}).includes(doc.id)&&
       !hardIndispoBlocks(doc,tgtPid,dk)&&
       !nightOnUnavailBlocks(doc,tgtPid,dk)&&
@@ -21123,8 +21357,8 @@ function generateAlgo(ptargets, genYear, genMonth){
       const altCandidates=docs.filter(alt=>
         alt.id!==doc.id&&
         isInContract(alt,sourceDk)&&
-        alt.allowedPosts.includes(sourcePid)&&
-        (!hasChainSource||alt.allowedPosts.includes(chainSourcePost.id))&&
+        peutPoste(alt,sourcePid)&&
+        (!hasChainSource||peutPoste(alt,chainSourcePost.id))&&
         !Object.values(shifts[sourceDk]||{}).includes(alt.id)&&
         !hardIndispoBlocks(alt,sourcePid,sourceDk)&&
         !computeRepos(sourceDk).has(alt.id)&&
@@ -21270,7 +21504,7 @@ function generateAlgo(ptargets, genYear, genMonth){
         const candidates=docs.filter(doc=>{
           if(!isAssistantRole(doc.role)&&!doc.doublureEligible) return false;
           if(!isInContract(doc,dk)) return false;
-          if(!doc.allowedPosts.includes(pid)) return false;
+          if(!peutPoste(doc,pid)) return false;
           if(!underAnnualCap(doc,post)) return false;
           if(indispos.some(i=>i.docId===doc.id&&dk>=i.start&&dk<=i.end&&i.type!=='pref'&&i.type!=='unavail_post')) return false;
           if(repos.has(doc.id)) return false;
@@ -21945,10 +22179,10 @@ function renderGardes(){
    CONGÉS
 ══════════════════════════════════════════ */
 // [2026-09-29] Droit individuel (fiche médecin, « Droit annuel de congés ») ; vide = droit du grade
-function congeRoleDefault(role){ return role==='Médecin Généraliste'?0:isAssistantRole(role)?30:40; }
+function congeRoleDefault(role){ return isMGRole(role)?0:isAssistantRole(role)?30:40; }
 function congeEntitlement(doc){
   if(doc&&doc.congeDroit!=null&&doc.congeDroit!==''&&!isNaN(+doc.congeDroit)) return +doc.congeDroit;
-  if(doc.role==='Médecin Généraliste') return 0;
+  if(isMGRole(doc.role)) return 0;
   if(isAssistantRole(doc.role)) return 30;
   return 40;
 }
@@ -22205,7 +22439,7 @@ function printSyntheseMedecins(){
   }
   function congeEnt(doc){
     if(isAssistantRole(doc.role)) return '25 jours';
-    if(doc.role==='Médecin Généraliste') return '8 jours';
+    if(isMGRole(doc.role)) return '8 jours';
     return doc.targetHours+' jours';
   }
   function postNames(doc){
@@ -22229,7 +22463,7 @@ function printSyntheseMedecins(){
   }
 
   // Group by role
-  const roleOrder=['PH Urgences','PH SMUR','CCA','Assistant Urgences','Assistant SMUR ok','Médecin Généraliste'];
+  const roleOrder=['PH Urgences','PH SMUR','CCA','Assistant Urgences','Assistant SMUR ok','Médecin Généraliste','Triple zéro']; // [2026-12-02 TRIPLE-ZERO]
   let html=`<!DOCTYPE html><html><head><meta charset="UTF-8">
   <title>Synthèse Médecins — Julandrex</title>
   <style>
@@ -22465,7 +22699,7 @@ function renderDocs(filter=''){
     const u3Posts=posts.filter(p=>u3Ids.includes(p.id));
     const orderedPosts=[...nonU3Posts,...u3Posts];
     const postTags=orderedPosts.map(p=>`<span class="post-tag${doc.allowedPosts.includes(p.id)?'':' denied'}"
-      style="background:${p.color}22;color:${doc.allowedPosts.includes(p.id)?p.color:'var(--t3)'};"
+      style="background:${p.color}22;color:${peutPoste(doc,p.id)?p.color:'var(--t3)'};"
       onclick="togglePost(${doc.id},'${p.id}')" title="${p.full}">${p.name}${p.id.startsWith('u3-')?'<sub style="font-size:7px;">'+p.id.slice(-1)+'</sub>':''}</span>`).join('');
     return `<div class="doc-card">
       <div class="doc-card-top">
@@ -22493,7 +22727,7 @@ function exportAllIndivPDF(){
   const q=Math.floor(cm/3);
   const months=[q*3,q*3+1,q*3+2];
   const periodLabel=`T${q+1} ${cy}`;
-  const activeDocs=docs.filter(d=>congeEntitlement(d)>0||d.role!=='Médecin Généraliste');
+  const activeDocs=docs.filter(d=>congeEntitlement(d)>0||!isMGRole(d.role));
 
   const css=`@page{size:A4 landscape;margin:8mm;}*{box-sizing:border-box;margin:0;padding:0;font-family:Arial,sans-serif;}
   body{font-size:9px;color:#1a1a2e;background:#fff;}
@@ -22662,7 +22896,7 @@ function togglePostGroup(docId,pids){
   if(allAllowed){
     pids.forEach(pid=>{const i=doc.allowedPosts.indexOf(pid);if(i>=0)doc.allowedPosts.splice(i,1);});
   } else {
-    pids.forEach(pid=>{if(!doc.allowedPosts.includes(pid))doc.allowedPosts.push(pid);});
+    pids.forEach(pid=>{if(!peutPoste(doc,pid))doc.allowedPosts.push(pid);});
   }
   saveProfiles();
   renderDocs();
@@ -22780,7 +23014,7 @@ function openDocModal(id){
   const _pm14Row=document.getElementById('dm-pm14priority-row');
   const _pm14Cb=document.getElementById('dm-pm14priority');
   const _showPm14=()=>{
-    const isMG=document.getElementById('dm-role').value==='Médecin Généraliste';
+    const isMG=isMGRole(document.getElementById('dm-role').value); // [2026-12-02 TRIPLE-ZERO]
     if(_pm14Row) _pm14Row.style.display=isMG?'':'none';
   };
   if(_pm14Cb) _pm14Cb.checked=!!(doc?.pm14Priority);
@@ -26302,13 +26536,13 @@ function analyseExchange(r){
 
   // 1. Poste autorisé pour l'accepteur ?
   if(accLocal&&postObj){
-    if(!accLocal.allowedPosts||!accLocal.allowedPosts.includes(r.proposer_post)){
+    if(!accLocal.allowedPosts||!peutPoste(accLocal,r.proposer_post)){
       issues.push('🚫 '+accName+' n\'a pas accès au poste '+postName+' (profil non autorisé).');
     }
     if(r.proposer_post2){
       var post2Obj=posts.find(function(p){return p.id===r.proposer_post2;});
       var post2Name=post2Obj?(post2Obj.full||post2Obj.name):r.proposer_post2;
-      if(!accLocal.allowedPosts||!accLocal.allowedPosts.includes(r.proposer_post2)){
+      if(!accLocal.allowedPosts||!peutPoste(accLocal,r.proposer_post2)){
         issues.push('🚫 '+accName+' n\'a pas accès au poste '+post2Name+' (profil non autorisé).');
       }
     }
@@ -28512,7 +28746,7 @@ function _desidMatch(sets){                        // couplage maximal demandes 
 // Postes qui peuvent réellement accueillir la préférence de ce médecin ce jour-là
 function _desidPrefSlots(doc,target,dk){
   return prefCandidatePids(target,dk,doc).filter(function(p){
-    var P=getPost(p); if(!P||!postActiveOnDay(P,dk)||!(doc.allowedPosts||[]).includes(p)) return false;
+    var P=getPost(p); if(!P||!postActiveOnDay(P,dk)||!peutPoste(doc,p)) return false;
     if(unavailPostBlocks(doc,p,dk)) return false;
     return !lockedShifts.some(function(L){ return L.dk===dk&&L.pid===p&&L.docId!==doc.id; });
   });
@@ -28552,7 +28786,7 @@ function desidItemConflicts(doc,item,others,submId){
     if(absent.length) out.push('⛔ absent ce jour-là ('+(TYPE_LABEL[absent[0].type]||absent[0].type)+')');
     if(absDemande.length) out.push('⛔ contredit une autre de ses demandes'+(absDemande.some(function(o){return o._attente;})?' (fiche en attente)':' (même fiche)')+' : congé, repos ou formation ce jour-là');
     if(!activePids.length) out.push('⛔ '+lbl+' n\'existe pas ce jour-là ('+dow+')');
-    else if(!activePids.some(function(p){return (doc.allowedPosts||[]).includes(p);}))
+    else if(!activePids.some(function(p){return peutPoste(doc,p);}))
       out.push('⛔ '+doc.lastname+' n\'est autorisé sur aucun poste de « '+lbl+' » ce jour-là');
     var ownIp=indispos.filter(function(i){ return i.docId==doc.id&&i.type==='unavail_post'&&i.start===dk&&activePids.some(function(p){return prefMatchesPost(i.posteId,p);}); });
     var ownIpD=(others||[]).filter(function(o){ var t=desidResolvePoste(o.detail); return o.type==='ip'&&o.date_start===dk&&t&&activePids.some(function(p){return prefMatchesPost(t,p);}); });
@@ -28610,11 +28844,11 @@ function desidItemConflicts(doc,item,others,submId){
     if(lkd) out.push('⚠ déjà verrouillé sur '+(getPost(lkd.pid)||{}).name+' ce jour-là : le verrou l\'emporte, à corriger à la main');
     var cur=Object.entries(shifts[dk]||{}).find(function(e){ return e[1]===doc.id&&targetPids.includes(e[0])&&!(lkd&&lkd.pid===e[0]); });
     if(cur) out.push('ℹ actuellement placé sur '+(getPost(cur[0])||{}).name+' dans le planning : respecté à la prochaine génération, sinon à corriger à la main');
-    var mesPostes=activePids.filter(function(p){return (doc.allowedPosts||[]).includes(p);});
+    var mesPostes=activePids.filter(function(p){return peutPoste(doc,p);});
     if(activePids.length&&!mesPostes.length) out.push('ℹ sans effet : '+doc.lastname+' ne fait jamais ces postes');
     mesPostes.forEach(function(p){
       if((getPost(p)||{}).optional) return;        // poste facultatif (doublures) : sa couverture n'est pas exigée
-      var capables=docs.filter(function(d){ return d.id!==doc.id&&(d.allowedPosts||[]).includes(p)&&d.targetHours>0&&isInContract(d,dk)
+      var capables=docs.filter(function(d){ return d.id!==doc.id&&peutPoste(d,p)&&d.targetHours>0&&isInContract(d,dk)
         &&!indispos.some(function(i){ return i.docId==d.id&&dk>=i.start&&dk<=i.end&&i.type!=='pref'&&(i.type!=='unavail_post'||prefMatchesPost(i.posteId,p)); }); });
       if(!capables.length) out.push('⚠ plus personne d\'autre ne peut tenir '+(getPost(p)||{}).name+' ce jour-là');
     });
