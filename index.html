@@ -14462,7 +14462,7 @@ function solveurExtraire(months){
   const today=new Date().toLocaleDateString('sv-SE',{timeZone:'Europe/Brussels'});
   const AUTO='demi-garde-we';
   const G=posts.map(p=>p.id), info={};
-  G.forEach(pid=>{ const p=getPost(pid); info[pid]={section:p.section,garde:['soir','nuit','we'].includes(p.section),repos:!!p.repos,reposDim:!!((p.repos&&pid!=='pm14')||pid==='pm16'),
+  G.forEach(pid=>{ const p=getPost(pid); info[pid]={section:p.section,garde:['soir','nuit','we'].includes(p.section)&&!(pid!=='pm14'&&ESPACEMENT_NEUTRE_PIDS.includes(pid)) /* [2026-12-02 TRIPLE-ZERO] 2x TARD neutre pour l'espacement, comme dans le moteur (garde ne sert qu'à l'espacement dans modele.js) ; le pm14 garde son traitement du 17/11 */,repos:!!p.repos,reposDim:!!((p.repos&&pid!=='pm14')||pid==='pm16'),
     semaine:WEEK_GARDE_PIDS.includes(pid),maxG:MAX_GARDES_PIDS.includes(pid)}; });
   const lockSet=new Set(lockedShifts.filter(l=>l&&jours.includes(l.dk)).map(l=>l.dk+'|'+l.pid));
   const demiAuto=(dk,pid)=>{ const sh=(sharedShifts[dk]||{})[pid]; return !!(sh&&sh.auto===AUTO&&!lockSet.has(dk+'|'+pid)); };
