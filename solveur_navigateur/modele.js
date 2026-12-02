@@ -15,7 +15,10 @@
   const WEQ = ['we-coord', 'we-satmu', 'we-smur-sat', 'we-smur-sun'], VN = ['coord-n', 'smur-n', 'satmu-n'], VS = ['pm14', 'pm16'], SMUR = ['smur-n', 'we-smur-sat', 'we-smur-sun'];
   const DOUB = ['doub-coord', 'doub-smur', 'doubl-u-ad', 'doubl-u-bc'];
   const POIDS = { souhait: 1500, prioPH: 2, prioMG: 1, prioAsst: 4, quotaSeul: 5, vendEq: 8, trou: 10000, quota: 2000, oblig: 200, smur: 60, smurSous: 30, sem: 10, weT: 12, weM: 3, vend2: 6, vendSoir: 4,
-    chaine: 30, toujours: 30, demi: 250, stabilite: 1, heure: 2, doubSoft: 5, equite: 1, smurnA: 500 };
+    chaine: 30, toujours: 30, demi: 250, stabilite: 1, heure: 2, doubSoft: 5, equite: 1, smurnA: 500,
+    /* [02/12] plafond d'écart des PH : chaque PH reste à ±ecartPH (fraction de sa cible, ex. 0,10 = 10 points) de la moyenne des PH du planning de départ ;
+       au-delà, chaque heure d'écart coûte plafondPH (pénalité, pas contrainte dure : un cas impossible ne bloque jamais). ecartPH: null = désactivé. */
+    ecartPH: 0.10, plafondPH: 8 };
   const dayN = dk => Math.round(new Date(dk + 'T12:00:00Z').getTime() / 864e5);
   const isoWeek = dk => { const d = new Date(dk + 'T12:00:00Z'); const t = new Date(Date.UTC(d.getUTCFullYear(), d.getUTCMonth(), d.getUTCDate())); const n = (t.getUTCDay() + 6) % 7; t.setUTCDate(t.getUTCDate() - n + 3); return t.getUTCFullYear() * 100 + Math.ceil(((t - new Date(Date.UTC(t.getUTCFullYear(), 0, 1))) / 864e5 + 1) / 7); };
   const nxt = (dk, k) => { const t = new Date(dk + 'T12:00:00Z'); t.setUTCDate(t.getUTCDate() + k); return t.toISOString().slice(0, 10); };
@@ -87,6 +90,11 @@
     const HX = {}; const DEMI = demiGarde({ E, W, parDoc, parCase, C, addObj, gen, bin, I, dayN, nxt, mi, M, HX, init: opts.init, deb: opts.deb, fin: opts.fin, log });
     // 3. heures, gardes, règles individuelles, doublures
     const eligCount = {}; xv.forEach(v => { if (!v.force) { const k = v.d + '|' + v.c.pid; eligCount[k] = (eligCount[k] || 0) + 1; } });
+    // centre du plafond d'écart des PH : moyenne (heures / cible) des PH dans le planning de départ
+    let centrePH = null;
+    if (W.ecartPH != null && I0d) { const hI = {}; xv.forEach(v => { if (tient(v)) hI[v.d] = (hI[v.d] || 0) + Number(E.heures[v.ci] || 0); });
+      const rs = E.docs.filter(D => /^PH/.test(D.role) && D.cibleQ > 0).map(D => ((D.fixeH || 0) + (hI[D.id] || 0)) / D.cibleQ);
+      if (rs.length > 1) centrePH = rs.reduce((a, b) => a + b, 0) / rs.length; }
     E.docs.forEach(D => { const vs = parDoc[D.id] || []; if (!vs.length) return;
       const fx = E.autour.filter(a => a.doc == D.id && enPeriode(a.dk));
       const hExpr = vs.map(v => E.heures[v.ci] + ' ' + v.n).join(' + ') + (HX[D.id] ? ' ' + HX[D.id].join(' ') : '');
@@ -94,7 +102,10 @@
       if (D.cibleQ > 0) { const T = D.cibleQ, tr = 0.05 * T, segs = []; for (let k = 0; k < 8; k++) { const s = 's' + nc + '_' + k; segs.push(s); gen.push(s); addObj(s, W.heure * (/^Assistant/.test(D.role) ? W.prioAsst : /^PH/.test(D.role) ? W.prioPH : W.prioMG) * (k + 1) * 100 / T * (1 / 5)); }
         const o = 'o' + nc; gen.push(o); addObj(o, W.heure * 100 / T * (1 / 5));
         C(hExpr + ' + ' + segs.join(' + ') + ' - ' + o, '= ' + Math.round((T - D.fixeH) * 100) / 100);
-        segs.slice(0, 7).forEach(s => L.push(' b' + s + ': ' + s + ' <= ' + Math.round(tr * 100) / 100)); }
+        segs.slice(0, 7).forEach(s => L.push(' b' + s + ': ' + s + ' <= ' + Math.round(tr * 100) / 100));
+        if (centrePH != null && /^PH/.test(D.role)) { const bas = (centrePH - W.ecartPH) * T - (D.fixeH || 0), haut = (centrePH + W.ecartPH) * T - (D.fixeH || 0);
+          if (bas > 0) { const zb = 'zb' + nc; C(hExpr + ' + ' + zb, '>= ' + Math.round(bas * 100) / 100); gen.push(zb); addObj(zb, W.plafondPH); }
+          { const zh = 'zh' + nc; C(hExpr + ' - ' + zh, '<= ' + Math.round(Math.max(0, haut) * 100) / 100); gen.push(zh); addObj(zh, W.plafondPH); } } }
       M.forEach(m => { const vm = vs.filter(v => v.c.m === m), fm = fx.filter(a => mi(a.dk) === m), q = pm(D, m);
         { const gc = vm.filter(v => I(v.c.pid).maxG); if (D.cap != null && gc.length) C(somme(gc), '<= ' + Math.max(0, D.cap - fm.filter(a => I(a.pid).maxG).length)); }
         const sem = vm.filter(v => I(v.c.pid).semaine); if (q.wd != null && sem.length) C(somme(sem), '<= ' + Math.max(0, q.wd + 1 - fm.filter(a => I(a.pid).semaine).length));
