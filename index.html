@@ -1963,6 +1963,12 @@ document.addEventListener('DOMContentLoaded',function(){
     <input id="dg-label" type="text" placeholder="Ex: Médecins seniors" style="width:100%;margin-bottom:10px;">
     <label style="font-size:11px;color:var(--t3);">Grades inclus dans ce groupe</label>
     <div class="cbgroup" id="dg-roles" style="margin-top:6px;"></div>
+    <!-- [2026-12-02 GROUPE-SANS-GRADE] Grade facultatif : un groupe peut rester sans grade ; la case crée un grade du même nom -->
+    <label class="cbitem" id="dg-newrole-wrap" style="margin-top:10px;display:flex;align-items:flex-start;gap:6px;">
+      <input type="checkbox" id="dg-newrole" onchange="this.closest('.cbitem').classList.toggle('ck',this.checked)">
+      <span><span id="dg-newrole-lbl">Créer aussi un grade portant ce nom</span><br><span style="font-size:10px;color:var(--t3);">Le grade sera inclus dans ce groupe et choisissable sur les fiches des médecins.</span></span>
+    </label>
+    <div id="dg-hint" style="font-size:10px;color:var(--t3);margin-top:8px;">Sans grade coché, le groupe reste vide jusqu'à ce qu'on lui ajoute un grade.</div>
     <div class="mact">
       <button class="tb-ghost tb-btn" id="dg-delete-btn" onclick="deleteDocGroupFromModal()" style="color:var(--err);margin-right:auto;">Supprimer</button>
       <button class="tb-ghost tb-btn" onclick="closeModal('doc-group-modal')">Annuler</button>
@@ -2581,8 +2587,11 @@ function activeDocGroups(){
   }
   return docGroups.length?docGroups:[{id:null,label:'Tous les médecins',roles:null}];
 }
+// [2026-12-02 GROUPE-SANS-GRADE] roles:null (repli « Tous les médecins ») = tout le monde ; roles:[] = groupe encore
+// sans grade = AUCUN médecin (avant : joker qui reprenait tous les médecins, d'où l'ancien blocage à l'enregistrement).
 function docMatchesGroup(d,g){
-  return !g.roles||!g.roles.length||g.roles.includes(d.role);
+  if(!g||!Array.isArray(g.roles)) return true;
+  return g.roles.includes(d.role);
 }
 // [FIX] Partagé par renderStatPost()/renderConges() — évitait une ligne dupliquée
 // verbatim aux deux endroits.
@@ -22212,8 +22221,37 @@ function openDocGroupModal(id){
       <input type="checkbox" value="${escHtml(r)}"${selectedRoles.includes(r)?' checked':''}
         onchange="this.closest('.cbitem').classList.toggle('ck',this.checked)">
       <span>${escHtml(r)}</span>
-    </label>`).join(''):'<div style="font-size:11px;color:var(--t3);">Aucun grade créé pour l\'instant — un groupe sans grade sélectionné regroupera tous les médecins.</div>';
+    </label>`).join(''):'<div style="font-size:11px;color:var(--t3);">Aucun grade créé pour l\'instant.</div>';
+  // [2026-12-02 GROUPE-SANS-GRADE] Case « Créer aussi un grade portant ce nom » : cochée pour un nouveau groupe, décochée en modification
+  const cb=document.getElementById('dg-newrole');
+  if(cb){ cb.checked=!g; cb.disabled=false; }
+  const lbl=document.getElementById('dg-label');
+  if(lbl) lbl.oninput=_dgMajCaseGrade;
+  _dgMajCaseGrade();
   openModal('doc-group-modal');
+}
+// Comparaison de noms de grade sans casse, accents ni espaces superflus (évite « Triple zéro » / « triple zero » en double)
+function _dgNormGrade(s){
+  return String(s||'').normalize('NFD').replace(/[̀-ͯ]/g,'').replace(/\s+/g,' ').trim().toLowerCase();
+}
+function _dgGradeExistant(nom){
+  const n=_dgNormGrade(nom);
+  return n?(roles.find(r=>_dgNormGrade(r)===n)||null):null;
+}
+// Libellé et état de la case selon le nom tapé : grade déjà existant → case inutile, on le dit
+function _dgMajCaseGrade(){
+  const cb=document.getElementById('dg-newrole'), txt=document.getElementById('dg-newrole-lbl'), wrap=document.getElementById('dg-newrole-wrap');
+  if(!cb||!txt) return;
+  const nom=(document.getElementById('dg-label').value||'').trim();
+  const exist=_dgGradeExistant(nom);
+  if(exist){
+    cb.disabled=true;
+    txt.textContent='Le grade « '+exist+' » existe déjà : cochez-le dans la liste ci-dessus.';
+  } else {
+    cb.disabled=false;
+    txt.textContent=nom?'Créer aussi un grade « '+nom+' »':'Créer aussi un grade portant ce nom';
+  }
+  if(wrap) wrap.classList.toggle('ck',cb.checked&&!cb.disabled);
 }
 function editCurrentDocGroup(){
   if(!docGroups.length) return;
@@ -22224,12 +22262,21 @@ function saveDocGroup(){
   const label=document.getElementById('dg-label').value.trim();
   if(!label){ alert('Nom du groupe requis.'); return; }
   const selRoles=[...document.querySelectorAll('#dg-roles input:checked')].map(c=>c.value);
-  // [FIX] La création d'un groupe doit être corrélée à l'existence de grades : si des
-  // grades existent déjà, au moins un doit être coché — sinon un groupe "roles:[]" est
-  // traité comme un joker par docMatchesGroup() et matche silencieusement tous les
-  // médecins (doublon fantôme dans Stats postes / Heures / Direction / Congés). Seul cas
-  // où un groupe sans grade est accepté : aucun grade n'existe encore dans l'app.
-  if(roles.length&&!selRoles.length){ alert('Sélectionnez au moins un grade pour ce groupe.'); return; }
+  // [2026-12-02 GROUPE-SANS-GRADE] Demande du Dr Sorce : un groupe peut être enregistré sans grade (il reste vide :
+  // docMatchesGroup ne le traite plus comme un joker), et la case « Créer aussi un grade » crée un grade du même nom,
+  // inclus dans le groupe et choisissable sur les fiches. Remplace le blocage « Sélectionnez au moins un grade ».
+  const cbNew=document.getElementById('dg-newrole');
+  let gradeCree=null;
+  if(cbNew&&cbNew.checked){
+    const exist=_dgGradeExistant(label);
+    if(exist){ if(!selRoles.includes(exist)) selRoles.push(exist); }
+    else {
+      roles.push(label);
+      if(!rolePostsMap[label]) rolePostsMap[label]=posts.map(p=>p.id); // comme « + Ajouter » de Gérer les grades : tous les postes par défaut
+      selRoles.push(label);
+      gradeCree=label;
+    }
+  }
   if(_dgEditId){
     const g=docGroups.find(x=>x.id===_dgEditId);
     if(g){ g.label=label; g.roles=selRoles; }
@@ -22240,6 +22287,12 @@ function saveDocGroup(){
   saveProfiles();
   closeModal('doc-group-modal');
   renderDocs();
+  if(gradeCree){
+    if(typeof _refreshDmRoleSelect==='function') _refreshDmRoleSelect();
+    if(typeof showToast==='function') showToast('✅ Grade « '+gradeCree+' » créé : choisissez-le sur la fiche des médecins concernés (bouton ✎).',5000);
+  } else if(!selRoles.length&&typeof showToast==='function'){
+    showToast('Groupe « '+label+' » enregistré sans grade : il reste vide tant qu\'aucun grade n\'y est ajouté.',5000);
+  }
 }
 function deleteDocGroupFromModal(){
   if(!_dgEditId) return;
@@ -22333,6 +22386,10 @@ function renderDocs(filter=''){
       <div class="posts-tags">${postTags}</div>
     </div>`;
   }).join('');
+  // [2026-12-02 GROUPE-SANS-GRADE] Groupe encore sans grade : le dire plutôt qu'une page vide
+  if(!filtered.length&&!fl&&Array.isArray(cat.roles)&&!cat.roles.length){
+    document.getElementById('doc-grid').innerHTML='<div id="dg-vide" style="grid-column:1/-1;font-size:12px;color:var(--t3);padding:18px 4px;">Ce groupe n\'a encore aucun grade. Cliquez sur « ✎ Modifier groupe » pour lui ajouter un ou plusieurs grades : les médecins qui portent ces grades apparaîtront ici.</div>';
+  }
 }
 
 function exportAllIndivPDF(){
