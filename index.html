@@ -1818,6 +1818,11 @@ document.addEventListener('DOMContentLoaded',function(){
       <button type="button" class="tb-ghost tb-btn" onclick="pmAddClosure()" style="font-size:11px;margin-top:4px;">+ Ajouter une fermeture</button>
       <div style="font-size:10.5px;color:var(--t3);margin-top:4px;line-height:1.4;">Ces jours-là, le moteur ne place personne sur ce poste et la case n'est pas comptée « à pourvoir ». Exemple : fermeture d'été, travaux.</div>
     </div>
+    <!-- [2026-12-02 REP-COLONNE-POSTE] Colonne du poste dans la vue Répartition (Citadelle, postes hors colonnes fixes) -->
+    <div class="frow" id="pm-rep-row" style="display:none;"><label class="flbl">Colonne dans la répartition</label>
+      <div style="display:flex;align-items:center;gap:8px;flex-wrap:wrap;"><span id="pm-rep-txt" style="font-size:12px;color:var(--t2);"></span>
+      <button type="button" class="tb-ghost tb-btn" style="font-size:11px;" onclick="repAskPlacement(document.getElementById('pm-id').value)">Choisir…</button></div>
+    </div>
     <div class="mact">
       <button class="tb-ghost tb-btn" onclick="closeModal('post-modal')">Annuler</button>
       <button class="tb-primary tb-btn" onclick="savePost()">Enregistrer</button>
@@ -6641,6 +6646,90 @@ const REP_COLS={
      {h:'Chef et adjoints',exc:'chef',w:10},
      {h:'Francorchamps',exc:'franco',pids:['circuit'],w:12}]
 };
+// ── [2026-12-02 REP-COLONNE-POSTE] Colonne propre d'un poste créé dans l'onglet Postes ─────────────────────────────────────────────
+// Demande de G. Sorce (02/12/2026) : un nouveau poste (ex. « GU3.0 WE ») doit avoir SA colonne dans la vue Répartition, et le
+// gestionnaire doit pouvoir dire sur quel plateau. Avant : les colonnes étaient écrites en dur (REP_COLS) et tout autre poste tombait
+// dans « Autres postes » (plateau B). Le choix est rangé sur le poste : post.repCol = {tab:1|2, after:'<titre de colonne>'|null}
+// (absent = « Autres postes », comme avant). Il voyage avec les postes (stockage local, puis hospital_config à la publication).
+// Seuls les postes hors des colonnes fixes sont concernés ; les colonnes fixes ne bougent pas.
+const _REP_FIXED_PIDS=new Set([].concat(...Object.values(REP_COLS).map(cs=>[].concat(...cs.map(c=>c.pids||[])))).concat(['admin']));
+function repTabName(t){ return +t===1?'Plateau A':'Plateau B'; }
+function repPostColumn(p){
+  const hh=t=>String(t||'').slice(0,2);
+  return {h:p.name||p.id,sub:(p.start&&p.end?hh(p.start)+'h-'+hh(p.end)+'h':''),pids:[p.id],w:8,postCol:p.id};
+}
+// Colonnes d'un plateau : colonnes fixes + colonnes des postes placés sur ce plateau (après la colonne choisie, sinon à la fin).
+// keep(p) : le poste a-t-il quelque chose à montrer ce mois-ci (sinon sa colonne est masquée, comme « Autres postes »).
+function repColsOf(tab,keep){
+  const cols=REP_COLS[tab].slice();
+  posts.filter(p=>p&&!_REP_FIXED_PIDS.has(p.id)&&p.repCol&&+p.repCol.tab===+tab&&(!keep||keep(p))).forEach(p=>{
+    const c=repPostColumn(p), a=p.repCol.after||null;
+    let i=a?cols.findIndex(x=>!x.postCol&&x.h===a):-1;
+    if(i<0){ cols.push(c); return; }
+    while(i+1<cols.length&&cols[i+1].postCol&&cols[i+1]._after===a) i++; // plusieurs postes après la même colonne : dans l'ordre des postes
+    c._after=a; cols.splice(i+1,0,c);
+  });
+  return cols;
+}
+// Fenêtre « Dans quelle colonne ? » : plateau A, plateau B ou « Autres postes » (pas de colonne propre), et place dans le plateau.
+// pid absent : choix du poste parmi ceux qui n'ont pas de colonne fixe.
+function repAskPlacement(pid,opts){
+  opts=opts||{};
+  const libres=posts.filter(p=>p&&!_REP_FIXED_PIDS.has(p.id));
+  if(!libres.length){ showToast('Tous les postes ont déjà une colonne fixe dans la répartition.'); return; }
+  let p=pid?getPost(pid):(libres.find(x=>!x.repCol)||libres[0]);
+  if(!p) return;
+  if(_REP_FIXED_PIDS.has(p.id)){ showToast('Ce poste a déjà sa colonne fixe dans la répartition.'); return; }
+  const ov=document.createElement('div');
+  ov.style.cssText='position:fixed;inset:0;background:rgba(0,0,0,.6);z-index:10000;display:flex;align-items:center;justify-content:center;';
+  const box=document.createElement('div');
+  box.style.cssText='background:var(--bg1);border:1px solid var(--line2);border-radius:12px;padding:22px;width:470px;max-width:92vw;';
+  const cur=p.repCol&&(+p.repCol.tab===1||+p.repCol.tab===2)?String(+p.repCol.tab):(opts.nouveau?'':'0');
+  const radio=(v,l,d)=>'<label style="display:flex;gap:8px;align-items:flex-start;padding:7px 9px;border:1px solid var(--line);border-radius:8px;margin-top:6px;cursor:pointer;">'
+    +'<input type="radio" name="rep-tab" value="'+v+'"'+(cur===v?' checked':'')+' style="margin-top:2px;"><span><b>'+repEsc(l)+'</b><br><span style="font-size:11px;color:var(--t3);">'+repEsc(d)+'</span></span></label>';
+  box.innerHTML='<div style="font-size:15px;font-weight:700;color:var(--t1);margin-bottom:2px;">'+(opts.nouveau?'Nouveau poste : sa colonne dans la répartition':'Colonne dans la répartition')+'</div>'
+    +(pid?'<div style="font-size:12px;color:var(--t2);margin-bottom:8px;">« '+repEsc(p.name||p.id)+' » — '+repEsc(p.full||'')+'</div>'
+      :'<div style="font-size:12px;color:var(--t2);margin:4px 0 8px;">Poste : <select class="fsel" id="rep-pl-post" style="width:auto;">'
+        +libres.map(x=>'<option value="'+repEsc(x.id)+'"'+(x.id===p.id?' selected':'')+'>'+repEsc((x.name||x.id)+' — '+(x.full||''))+'</option>').join('')+'</select></div>')
+    +'<div style="font-size:12px;color:var(--t2);">Sur quel plateau faut-il afficher sa colonne ?</div>'
+    +radio('1','Plateau A','Jour et nuits : Coord, SMUR, SATMU, A-D, B-C, Poly, Projets, gardes de nuit')
+    +radio('2','Plateau B','Gardes, soirs et week-ends : U3, 14-22, 16-00, gardes U3, doublure WE, chefs, Francorchamps')
+    +radio('0','Pas de colonne propre','Le poste reste dans la colonne « Autres postes » du plateau B')
+    +'<div id="rep-pl-after-wrap" style="margin-top:10px;font-size:12px;color:var(--t2);">Placer la colonne après : <select class="fsel" id="rep-pl-after" style="width:auto;"></select></div>'
+    +'<div id="rep-pl-err" style="display:none;color:var(--err);font-size:12px;margin-top:8px;">Choisissez un plateau.</div>'
+    +'<div class="mact" style="margin-top:14px;"><button class="tb-ghost tb-btn" data-x>'+(opts.nouveau?'Plus tard':'Annuler')+'</button><button class="tb-primary tb-btn" data-ok>Enregistrer</button></div>';
+  ov.appendChild(box); document.body.appendChild(ov);
+  const val=()=>{ const r=box.querySelector('input[name="rep-tab"]:checked'); return r?r.value:''; };
+  const fillAfter=()=>{
+    const t=val(), wrap=box.querySelector('#rep-pl-after-wrap'), sel=box.querySelector('#rep-pl-after');
+    if(t!=='1'&&t!=='2'){ wrap.style.display='none'; return; }
+    wrap.style.display='';
+    const others=repColsOf(+t).filter(c=>!c.postCol);
+    const was=(p.repCol&&+p.repCol.tab===+t)?(p.repCol.after||''):'';
+    sel.innerHTML='<option value="">la dernière colonne (à la fin)</option>'+others.map(c=>'<option value="'+repEsc(c.h)+'"'+(c.h===was?' selected':'')+'>'+repEsc(c.h+(c.sub?' ('+c.sub+')':''))+'</option>').join('');
+  };
+  box.querySelectorAll('input[name="rep-tab"]').forEach(r=>r.addEventListener('change',fillAfter));
+  const ps=box.querySelector('#rep-pl-post');
+  if(ps) ps.addEventListener('change',()=>{ const n=getPost(ps.value); if(!n) return; p=n;
+    const t=p.repCol&&(+p.repCol.tab===1||+p.repCol.tab===2)?String(+p.repCol.tab):'0';
+    box.querySelectorAll('input[name="rep-tab"]').forEach(r=>{ r.checked=(r.value===t); }); fillAfter(); });
+  fillAfter();
+  const close=()=>ov.remove();
+  box.querySelector('[data-x]').onclick=close;
+  ov.addEventListener('click',e=>{ if(e.target===ov) close(); });
+  box.querySelector('[data-ok]').onclick=()=>{
+    const t=val();
+    if(!t){ box.querySelector('#rep-pl-err').style.display=''; return; }
+    if(t==='0') delete p.repCol;
+    else p.repCol={tab:+t,after:box.querySelector('#rep-pl-after').value||null};
+    savePosts();
+    close();
+    if(t!=='0'&&planViewMode==='rep'&&repTab!==+t) repTab=+t;
+    render();
+    try{ if(typeof renderPosts==='function') renderPosts(); }catch(e){}
+    showToast(t==='0'?'« '+(p.name||p.id)+' » reste dans « Autres postes ».':'Colonne « '+(p.name||p.id)+' » placée sur le '+repTabName(t)+'. Elle partira en base à la prochaine publication.');
+  };
+}
 function repSlot(dk,pid,key,ctx){
   const post=getPost(pid); if(!post) return '';
   const id=(shifts[dk]||{})[pid];
@@ -6720,16 +6809,24 @@ function renderRepartition(){
   const d2=dim(cy,cm), todayK=dkey(new Date().getFullYear(),new Date().getMonth(),new Date().getDate());
   const ctx={repos:{},ini:docInitialsMap(docs)};
   for(let d=1;d<=d2;d++){ const k=dkey(cy,cm,d); ctx.repos[k]=computeRepos(k); }
-  let cols=REP_COLS[repTab].slice();
-  // Postes de la config absents des deux feuilles : colonne « Autres postes » pour ne rien masquer
+  // [2026-12-02 REP-COLONNE-POSTE] un poste a quelque chose à montrer ce mois-ci : ouvert au moins un jour, ou une case remplie
+  const _repMois=Array.from({length:d2},(_,i)=>dkey(cy,cm,i+1));
+  const _repVisible=p=>_repMois.some(k=>postActiveOnDay(p,k)||(shifts[k]||{})[p.id]!=null);
+  let cols=repColsOf(repTab,_repVisible);
+  // Postes de la config absents des deux feuilles (et sans colonne propre) : colonne « Autres postes » pour ne rien masquer
   if(repTab===2){
-    const known=new Set([].concat(...Object.values(REP_COLS).map(cs=>[].concat(...cs.map(c=>c.pids||[])))).concat(['admin']));
-    const others=posts.filter(p=>!known.has(p.id)&&Array.from({length:d2},(_,i)=>dkey(cy,cm,i+1)).some(k=>postActiveOnDay(p,k)||(shifts[k]||{})[p.id]!=null)).map(p=>p.id);
-    if(others.length) cols.push({h:'Autres postes',pids:others,keys:Object.fromEntries(others.map(p=>[p,(getPost(p)||{}).name||p])),w:12});
+    const others=posts.filter(p=>!_REP_FIXED_PIDS.has(p.id)&&!(p.repCol&&(+p.repCol.tab===1||+p.repCol.tab===2))&&_repVisible(p)).map(p=>p.id);
+    if(others.length) cols.push({h:'Autres postes',pids:others,keys:Object.fromEntries(others.map(p=>[p,(getPost(p)||{}).name||p])),w:12,autres:1});
   }
   const DS=['dim','lun','ma','mer','jeu','ven','sam'];
+  // En-tête : une colonne de poste (ou « Autres postes ») se règle d'un clic (plateau, place)
+  const _repTh=c=>{
+    const lien=c.postCol?' style="cursor:pointer;" title="Changer le plateau ou la place de cette colonne" onclick="repAskPlacement(\''+repEsc(c.postCol)+'\')"'
+      :(c.autres?' style="cursor:pointer;" title="Donner une colonne propre à un de ces postes" onclick="repAskPlacement()"':'');
+    return '<span'+lien+'>'+repEsc(c.h)+(c.postCol||c.autres?' <span style="font-size:10px;opacity:.6;">⚙</span>':'')+'</span>';
+  };
   let h=repModeBar()+'<table class="rep-table"><thead><tr><th style="left:0;z-index:11;position:sticky;width:58px;">Jour</th>'
-    +cols.map(c=>'<th class="'+(c.night?'rep-night':'')+'" style="width:'+c.w+'%">'+repEsc(c.h)+(c.sub?'<small>'+repEsc(c.sub)+'</small>':'')+'</th>').join('')+'</tr></thead><tbody>';
+    +cols.map(c=>'<th class="'+(c.night?'rep-night':'')+'" style="width:'+c.w+'%">'+_repTh(c)+(c.sub?'<small>'+repEsc(c.sub)+'</small>':'')+'</th>').join('')+'</tr></thead><tbody>';
   for(let d=1;d<=d2;d++){
     const k=dkey(cy,cm,d), we=isWE(k), dow=dowOf(k), ferie=isHoliday(k)&&dow!==0&&dow!==6;
     h+='<tr class="'+(we?'rep-we':'')+(k===todayK?' rep-today':'')+'"><td class="rep-day">'+DS[dow]+' '+String(d).padStart(2,'0')
@@ -23255,6 +23352,12 @@ function openPostModal(id){
   pmRenderClosures(post&&Array.isArray(post.closures)?post.closures:[]);
   const sel=document.getElementById('pm-chain');
   sel.innerHTML='<option value="">— Aucun —</option>'+posts.map(p=>`<option value="${p.id}"${p.id===post?.chain?' selected':''}>${p.full}</option>`).join('');
+  // [2026-12-02 REP-COLONNE-POSTE] plateau de la colonne (poste existant hors colonnes fixes, Citadelle) ; un nouveau poste est demandé à l'enregistrement
+  const _rr=document.getElementById('pm-rep-row');
+  if(_rr){ const _ok=!!post&&!_jlxModeFiches()&&!_REP_FIXED_PIDS.has(post.id);
+    _rr.style.display=_ok?'':'none';
+    if(_ok) document.getElementById('pm-rep-txt').textContent=post.repCol&&(+post.repCol.tab===1||+post.repCol.tab===2)
+      ?repTabName(post.repCol.tab)+(post.repCol.after?', après « '+post.repCol.after+' »':', à la fin'):'Pas de colonne propre (« Autres postes », plateau B)'; }
   openModal('post-modal');
 }
 
@@ -23307,6 +23410,8 @@ function savePost(){
   closeModal('post-modal');
   renderPosts();
   render();
+  // [2026-12-02 REP-COLONNE-POSTE] nouveau poste (Citadelle) : demander sur quel plateau afficher sa colonne
+  if(!id&&!_jlxModeFiches()){ const _np=posts[posts.length-1]; if(_np&&_np.name===data.name) repAskPlacement(_np.id,{nouveau:true}); }
 }
 
 /* ══════════════════════════════════════════
