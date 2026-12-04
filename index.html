@@ -2624,6 +2624,13 @@ const POSTE_GRADES={
   'gu3.0-we-1796209760165':{ rangs:[['Triple zéro']], equilibre:true },
   '2x-14-22-1796215894886':{ rangs:[['Triple zéro'],['Médecin Généraliste'],['Assistant Urgences','Assistant SMUR ok']], equilibre:true },
 };
+// ── [2026-12-04 POLY-MOIS] Plafond mensuel PAR MÉDECIN d'un poste, règle générale MOLLE ───────────────────────────────────────────
+// Demande du Dr Sorce (04/12/2026) : « règle générale le poste poly max 1x/mois sauf si pas d'autre choix ».
+// Moteur : à la pose, un médecin qui a déjà atteint le plafond du mois n'est choisi que si aucun autre candidat n'est possible ;
+// passe de fin postePlafondMoisSanitize (moteur_passes.js) : un 2e Poly du mois passe à un médecin qui n'en a pas, sinon il reste
+// (dernier recours) et c'est écrit dans le journal des écarts. Solveur : chaque Poly au-delà du plafond coûte POIDS.plafondMois.
+// Retour arrière : vider la table.
+const POSTE_PLAFOND_MOIS={ poly:1 };
 // Rang du médecin pour ce poste : 0, 1, 2… ; -1 = son grade n'y a pas droit ; 0 pour un poste sans règle de grade.
 function posteGradeRang(doc,pid){
   const R=POSTE_GRADES[pid]; if(!R) return 0;
@@ -6436,6 +6443,13 @@ function renderReglesGlobales(){
       {icon:'✅',label:'Postes autorisés : pm14 (14h–22h) et WE-E uniquement'},
       {icon:'📅',label:'Max 1 pm14 / semaine · aucune autre garde'},
     ]},
+    // [2026-12-04 POLY-MOIS] Demande du Dr Sorce du 04/12/2026 (voir POSTE_PLAFOND_MOIS et postePlafondMoisSanitize)
+    {title:'🏥 Poly',color:'#14b8a6',rules:(function(){
+      const nomP=(pid,def)=>escHtml((getPost(pid)||{}).name||def);
+      return Object.keys(POSTE_PLAFOND_MOIS).filter(pid=>getPost(pid)).map(pid=>({icon:'1️⃣',
+        label:nomP(pid,pid)+' : au plus '+POSTE_PLAFOND_MOIS[pid]+' fois par mois et par médecin, sauf s\'il n\'y a pas d\'autre choix',
+        detail:'Le moteur choisit d\'abord un médecin qui ne l\'a pas encore eu ce mois-ci ; un 2e '+nomP(pid,pid)+' n\'est donné que si personne d\'autre ne peut le prendre (écrit dans le journal des écarts). « Améliorer avec le solveur » applique la même règle'}));
+    })()},
     // [2026-12-02 TRIPLE-ZERO] Décisions du Dr Sorce du 02/12/2026 (voir POSTE_GRADES et gradePosteBalanceSanitize)
     {title:'0️⃣ Triple zéro',color:'#60a5fa',rules:(function(){
       const nomP=(pid,def)=>escHtml((getPost(pid)||{}).name||def);
@@ -13096,6 +13110,60 @@ function gradePosteBalanceSanitize(months,allowedKeys){
   if(done.length) console.log('⚖️ gradePosteBalanceSanitize : '+done.length+' case(s) déplacée(s).',done);
   return done;
 }
+// ── [2026-12-04 POLY-MOIS] Plafond mensuel par médecin d'un poste (POSTE_PLAFOND_MOIS), règle molle ─────────────────────────────────
+// Demande du Dr Sorce (04/12/2026) : « le poste poly max 1x/mois sauf si pas d'autre choix ». La boucle de génération l'applique à
+// la pose ; cette passe de fin rattrape ce que les passes de secours et l'amélioration progressive ont pu déplacer : pour chaque mois,
+// chaque case au-delà du plafond passe à un médecin autorisé qui est encore sous le plafond (le moins servi d'abord), avec
+// l'éligibilité complète du receveur (_gradePosteTake : directement, ou par échange de son poste du jour ou d'un jour voisin).
+// Jamais une case verrouillée, issue d'un desiderata, prioritaire ou scindée ; seulement dans le périmètre généré (jours à venir).
+// Sans receveur possible, la case reste (dernier recours) et c'est écrit dans le journal des écarts (« poste-plafond-mois »).
+function postePlafondMoisCompte(docId,pid,y,m){
+  let n=0; const d2=dim(y,m); for(let d=1;d<=d2;d++){ if((shifts[dkey(y,m,d)]||{})[pid]===docId) n++; } return n;
+}
+function postePlafondMoisSanitize(months,allowedKeys){
+  const done=[]; if(!months||!months.length) return done;
+  const nm=id=>{ const d=docs.find(x=>x.id===id); return d?d.lastname:('#'+id); };
+  const journal=(k,pid,docId,docName,detail)=>{ window._btViolations=window._btViolations||[];
+    window._btViolations.push({dk:k,postId:pid,docId:docId,docName:docName,type:'poste-plafond-mois',detail:detail}); };
+  Object.keys(POSTE_PLAFOND_MOIS).forEach(pid=>{
+    const cap=POSTE_PLAFOND_MOIS[pid], P=getPost(pid); if(!P||cap==null) return;
+    months.forEach(([y,m])=>{
+      const jours=[]; for(let d=1;d<=dim(y,m);d++){ const k=dkey(y,m,d); if(!allowedKeys||allowedKeys.has(k)) jours.push(k); }
+      const cpt=id=>postePlafondMoisCompte(id,pid,y,m);
+      const tenants=[...new Set(jours.map(k=>(shifts[k]||{})[pid]).filter(id=>id!=null))];
+      tenants.forEach(id=>{
+        const X=docs.find(d=>d.id===id); if(!X) return;
+        for(let it=0;it<10&&cpt(X.id)>cap;it++){
+          const cells=jours.filter(k=>(shifts[k]||{})[pid]===X.id&&!_adelineProtected(k,pid,X.id)).sort().reverse();
+          const recv=docs.filter(R=>R.id!==X.id&&R.active!==false&&!R.specialCase&&!/^TEST$/i.test(R.lastname||'')&&peutPoste(R,pid)&&cpt(R.id)<cap)
+            .sort((a,b)=>cpt(a.id)-cpt(b.id)||a.id-b.id);
+          let moved=false;
+          outer:
+          for(const k of cells){
+            for(const R of recv){
+              const avant=cpt(X.id), sw=_gradePosteTake(k,pid,X,R);
+              if(sw===null) continue;
+              const detail=(P.name||pid)+' du '+k+' : '+X.lastname+' → '+R.lastname+(sw?(sw.indexOf('@')>0?' (qui lui cède son '+sw.split('@')[0]+' du '+sw.split('@')[1]+')':' (qui lui cède son '+sw+' du '+k+')'):'')
+                +' (plafond de '+cap+' par mois)';
+              done.push({dk:k,poste:pid,de:X.lastname,a:R.lastname,jour:sw||undefined});
+              journal(k,pid,R.id,R.firstname+' '+R.lastname,detail);
+              moved=cpt(X.id)<avant; break outer; // un échange avec un jour voisin qui lui rendrait un autre Poly du mois n'avance pas : on s'arrête
+            }
+          }
+          if(!moved) break;
+        }
+        const reste=cpt(X.id);
+        if(reste>cap){
+          const ks=jours.filter(k=>(shifts[k]||{})[pid]===X.id).sort();
+          journal(ks[ks.length-1],pid,X.id,X.firstname+' '+X.lastname,(P.name||pid)+' : '+X.lastname+' en a '+reste+' en '+dkey(y,m,1).slice(0,7)
+            +' (plafond '+cap+' par mois) — dernier recours, aucun autre médecin autorisé ne pouvait le prendre');
+        }
+      });
+    });
+  });
+  if(done.length) console.log('⚖️ postePlafondMoisSanitize : '+done.length+' case(s) déplacée(s).',done);
+  return done;
+}
 // [2026-10-19] Plafonds propres au 14-22 pour un médecin qui reprend un pm14 en fin de génération : plafond mensuel de
 // fiche (ex. Dabbour 4), 1 pm14 par semaine pour un généraliste (2 si pm14Priority), 1 par mois pour un assistant.
 function pm14CapsOk(doc,dk){
@@ -14541,6 +14609,8 @@ function solveurExtraire(months){
     // [2026-12-02 TRIPLE-ZERO] Postes servis par grade (POSTE_GRADES) : rang de chaque médecin autorisé, et pour l'équilibre du premier
     // rang, par trimestre touché par la période : cases à décider (indices de demande), cases déjà tenues hors de ces cases (autres mois
     // du trimestre, cases figées) et part attendue de chacun (gradePostePoids, comme la passe de fin du moteur).
+    // [2026-12-04 POLY-MOIS] Plafond mensuel par médecin (Poly 1 fois par mois) : chaque case au-delà coûte dans le solveur
+    E.plafondsMois=Object.keys(POSTE_PLAFOND_MOIS).filter(pid=>getPost(pid)&&POSTE_PLAFOND_MOIS[pid]!=null).map(pid=>({pid:pid,max:POSTE_PLAFOND_MOIS[pid]}));
     E.gradesPostes=Object.keys(POSTE_GRADES).filter(pid=>getPost(pid)).map(pid=>{
       const R0=POSTE_GRADES[pid], rang={};
       actifs.forEach(d=>{ if(peutPoste(d,pid)) rang[d.id]=posteGradeRang(d,pid); });
@@ -15246,6 +15316,8 @@ async function confirmGenerate(){
     try{ R.n16Friday=n16FridayBalanceSanitize(months,new Set(_scopeKeys.filter(dk=>dk>=_todayDk))); }catch(e){ console.warn('n16FridayBalanceSanitize error:',e); } // [2026-11-22 N16-JOURS-PASSES] jours à venir seulement : les jours passés sont remis à l'identique après chaque tirage, un déplacement fait là s'écrivait au journal puis disparaissait
     // [2026-12-02 TRIPLE-ZERO] Postes servis par grade (GU3.0 WE, 2x TARD) : rang respecté, puis équilibre du premier rang par trimestre (jours à venir).
     try{ R.gradePoste=gradePosteBalanceSanitize(months,new Set(_scopeKeys.filter(dk=>dk>=_todayDk))); }catch(e){ console.warn('gradePosteBalanceSanitize error:',e); }
+    // [2026-12-04 POLY-MOIS] Plafond mensuel par médecin (Poly 1 fois par mois), sauf dernier recours (jours à venir).
+    try{ R.plafondMois=postePlafondMoisSanitize(months,new Set(_scopeKeys.filter(dk=>dk>=_todayDk))); }catch(e){ console.warn('postePlafondMoisSanitize error:',e); }
     try{ R.pm16Double=pm16DoubleSanitize(months); }catch(e){ console.warn('pm16DoubleSanitize error:',e); }
     // [2026-10-17] Dernier filet du poste 14-22 (non impératif, donc absent de finalHoleFill) : 2 trous en T1 2027 (22/03, 24/03).
     try{ R.pm14Fill=pm14HoleFill(months); }catch(e){ console.warn('pm14HoleFill error:',e); }
@@ -15315,6 +15387,7 @@ async function confirmGenerate(){
   // [2026-11-21 N16-VENDREDI] l'amélioration progressive peut déplacer des n16 entre PH : équilibre des 18-09 du vendredi refait sur le tirage retenu (jours à venir)
   try{ window.__n16Friday=n16FridayBalanceSanitize(months,new Set(_scopeKeys.filter(dk=>dk>=_todayDk))); }catch(e){ console.warn('n16FridayBalanceSanitize error:',e); }
   try{ window.__gradePoste=gradePosteBalanceSanitize(months,new Set(_scopeKeys.filter(dk=>dk>=_todayDk))); }catch(e){ console.warn('gradePosteBalanceSanitize error:',e); } // [2026-12-02 TRIPLE-ZERO] l'amélioration progressive peut aussi déplacer ces postes
+  try{ window.__plafondMois=postePlafondMoisSanitize(months,new Set(_scopeKeys.filter(dk=>dk>=_todayDk))); }catch(e){ console.warn('postePlafondMoisSanitize error:',e); } // [2026-12-04 POLY-MOIS] idem pour le plafond mensuel de Poly
   // [2026-11-15 DEMI-GARDE-WE] demi-gardes de WE de jour (règle de fiche), une seule fois, sur le tirage retenu ; consignées dans le journal des écarts
   try{ const _dg=demiGardeWEPass(months,_scopeKeys); window.__demiGardeWE=_dg; if(_dg.length){ window._btViolations=(window._btViolations||[]).concat(_dg); console.log('[DEMI-GARDE-WE]',_dg); } }catch(e){ console.warn('demiGardeWEPass error:',e); }
   // [2026-11-16 D6-REPRODUCTIBLE] fiche de reproduction : avec les mêmes données, ces valeurs redonnent le même planning
@@ -19801,6 +19874,12 @@ function generateAlgo(ptargets, genYear, genMonth){
             const _jq=gradePosteJoursTrim(post.id,gy,Math.floor(gm/3)*3);
             _gpLoad=new Map(eligible.map(d=>{ const w=gradePostePoids(d,post.id,_jq); return [d.id,w>0?gradePosteCompte(d.id,post.id,_jq)/w:Infinity]; }));
           }
+        }
+        // [2026-12-04 POLY-MOIS] Plafond mensuel par médecin (POSTE_PLAFOND_MOIS, ex. Poly 1 fois par mois) : un médecin qui l'a déjà
+        // atteint ce mois-ci n'est gardé que si personne d'autre ne peut prendre le poste (« sauf si pas d'autre choix »).
+        if(POSTE_PLAFOND_MOIS[post.id]!=null&&eligible.length>1){
+          const _cap=POSTE_PLAFOND_MOIS[post.id], _sous=eligible.filter(d=>postePlafondMoisCompte(d.id,post.id,gy,gm)<_cap);
+          if(_sous.length) eligible=_sous;
         }
 
         const isG=isGardePost(post);

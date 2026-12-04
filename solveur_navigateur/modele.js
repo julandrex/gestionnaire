@@ -19,6 +19,9 @@
     /* [02/12] plafond d'écart des PH : chaque PH reste à ±ecartPH (fraction de sa cible, ex. 0,10 = 10 points) de la moyenne des PH du planning de départ ;
        au-delà, chaque heure d'écart coûte plafondPH (pénalité, pas contrainte dure : un cas impossible ne bloque jamais). ecartPH: null = désactivé. */
     ecartPH: 0.10, plafondPH: 8,
+    /* [2026-12-04 POLY-MOIS] plafond mensuel par médecin d'un poste (E.plafondsMois, ex. Poly 1 fois par mois) : chaque case au-delà coûte
+       plafondMois ; règle molle (« sauf si pas d'autre choix ») : un trou reste bien plus cher (trou 10000). */
+    plafondMois: 400,
     /* [2026-12-02 TRIPLE-ZERO] postes servis par grade : coût d'une case par rang en dessous du premier (2x TARD : généraliste 300, assistant 600)
        et coût de l'écart de charge du trimestre entre premiers rangs (par case d'écart pour un temps plein). */
     rangGrade: 300, equilibreGrade: 60 };
@@ -114,6 +117,7 @@
         const sem = vm.filter(v => I(v.c.pid).semaine); if (q.wd != null && sem.length) C(somme(sem), '<= ' + Math.max(0, q.wd + 1 - fm.filter(a => I(a.pid).semaine).length));
         if (D.maxG != null) { const x = vm.filter(v => I(v.c.pid).maxG); if (x.length) C(somme(x), '<= ' + Math.max(0, D.maxG - fm.filter(a => I(a.pid).maxG).length)); }
         ecart(sem, q.wd, W.sem); ecart(vm.filter(v => WEQ.includes(v.c.pid)), q.we, W.weM);
+        (E.plafondsMois || []).forEach(pl => { const x = vm.filter(v => v.c.pid === pl.pid); if (x.length) surplus(x, Math.max(0, pl.max - fm.filter(a => a.pid === pl.pid).length), W.plafondMois); }); // [2026-12-04 POLY-MOIS]
         const vn = vm.filter(v => E.vendredi[v.ci] && VN.concat(['n16']).includes(v.c.pid)), vsr = vm.filter(v => E.vendredi[v.ci] && VS.includes(v.c.pid));
         surplus(vn, 1, W.vend2); if (vn.length && vsr.length) surplus(vn.concat(vsr), 1, W.vendSoir);
         const sm = vm.filter(v => SMUR.includes(v.c.pid) && !v.force); const smFix = fm.filter(a => SMUR.includes(a.pid)).length;
