@@ -27,7 +27,11 @@
     weAvantConge: 1500,
     /* [2026-12-02 TRIPLE-ZERO] postes servis par grade : coût d'une case par rang en dessous du premier (2x TARD : généraliste 300, assistant 600)
        et coût de l'écart de charge du trimestre entre premiers rangs (par case d'écart pour un temps plein). */
-    rangGrade: 300, equilibreGrade: 60 };
+    rangGrade: 300, equilibreGrade: 60,
+    /* [2026-12-05 TRIM-PAR-POSTE] règle de fiche « max N fois ce poste par trimestre » que le planning de départ (moteur) dépasse déjà :
+       la contrainte est tolérée au niveau du départ (jamais au-delà), mais chaque case en trop coûte plafondTrimHerite pour que le solveur
+       revienne dans la règle quand il le peut ; un trou reste plus cher. */
+    plafondTrimHerite: 5000 };
   const dayN = dk => Math.round(new Date(dk + 'T12:00:00Z').getTime() / 864e5);
   const isoWeek = dk => { const d = new Date(dk + 'T12:00:00Z'); const t = new Date(Date.UTC(d.getUTCFullYear(), d.getUTCMonth(), d.getUTCDate())); const n = (t.getUTCDay() + 6) % 7; t.setUTCDate(t.getUTCDate() - n + 3); return t.getUTCFullYear() * 100 + Math.ceil(((t - new Date(Date.UTC(t.getUTCFullYear(), 0, 1))) / 864e5 + 1) / 7); };
   const nxt = (dk, k) => { const t = new Date(dk + 'T12:00:00Z'); t.setUTCDate(t.getUTCDate() + k); return t.toISOString().slice(0, 10); };
@@ -42,6 +46,7 @@
     const NOMS = E.noms || [];
     const nomDe = d => ((NOMS.find(r => r.local_id === d) || {}).lastname || '').toUpperCase();
     const log = [];
+    const PLAF = new Set(), trimDe = dk => String(dk).slice(0, 4) + '-T' + (Math.floor((+String(dk).slice(5, 7) - 1) / 3) + 1); // [2026-12-05 TRIM-PAR-POSTE]
     const xv = E.elig.map(([ci, d]) => ({ ci, d, force: false })).concat(E.forcables.map(([ci, d]) => ({ ci, d, force: true })))
       .concat((E.chainables || []).map(([ci, d]) => ({ ci, d, force: false, chain: true }))).map((p, k) => ({ k, ci: p.ci, d: p.d, force: p.force, chain: !!p.chain, c: E.demande[p.ci], n: 'x' + k }));
     const parDoc = {}; xv.forEach(v => (parDoc[v.d] = parDoc[v.d] || []).push(v));
@@ -141,7 +146,13 @@
       if (D.fenetreDoublure === 'quarter' && db.length) C(somme(db), '<= ' + Math.max(0, 1 - dbF));
       if (D.fenetreDoublure === 'month') M.forEach(m => { const x = db.filter(v => v.c.m === m); if (x.length) C(somme(x), '<= 1'); });
       (D.regles || []).forEach(r => { const posts = r.posts || [];
-        if (r.type === 'max_post_per_quarter') { const x = vs.filter(v => posts.includes(v.c.pid)); if (x.length) C(somme(x), '<= ' + Math.max(0, (r.count != null ? r.count : 1) - fx.filter(a => posts.includes(a.pid)).length)); }
+        // [2026-12-05 TRIM-PAR-POSTE] N fois CHAQUE poste de la règle par trimestre civil, comme le moteur, les Alertes et l'aide de la règle
+        // (décision du Dr Sorce, 05/12 : « 1 par poste ») ; avant, les postes de la règle étaient comptés ensemble. Les cases du même trimestre
+        // hors de la période (D.horsTrim, calculé par le gestionnaire) comptent aussi.
+        if (r.type === 'max_post_per_quarter') { const cap = r.count != null ? r.count : 1;
+          posts.forEach(p => { const parQ = {}; vs.filter(v => v.c.pid === p).forEach(v => (parQ[trimDe(v.c.dk)] = parQ[trimDe(v.c.dk)] || []).push(v));
+            Object.entries(parQ).forEach(([q, x]) => { const deja = fx.filter(a => a.pid === p && trimDe(a.dk) === q).length + (((D.horsTrim || {})[q] || {})[p] || 0);
+              PLAF.add('c' + nc); C(somme(x), '<= ' + Math.max(0, cap - deja)); }); }); }
         if (r.type === 'weekly_exclusive_group') { const sw = {}; vs.filter(v => posts.includes(v.c.pid)).forEach(v => (sw[isoWeek(v.c.dk)] = sw[isoWeek(v.c.dk)] || []).push(v));
           Object.entries(sw).forEach(([w, x]) => { const deja = fx.filter(a => posts.includes(a.pid) && isoWeek(a.dk) == w).length; C(somme(x), '<= ' + Math.max(0, (r.count != null ? r.count : 2) - deja)); }); }
         if (r.type === 'mandatory_chain') [['coord', 'coord-n'], ['a', 'satmu-n'], ['b', 'smur-n']].forEach(([p, q]) => vs.filter(v => v.c.pid === p).forEach(v => {
@@ -206,7 +217,11 @@
           if (/^-?[\d.]+(?:e[+-]?\d+)?$/.test(tk)) { coef = +tk; continue; } if (!(tk in val)) { ok = false; break; } lhs += signe * coef * val[tk]; signe = 1; coef = 1; }
         if (!ok) continue; const rhs = +m[4], op = m[3];
         const viole = op === '<=' ? lhs > rhs + 1e-6 : op === '>=' ? lhs < rhs - 1e-6 : Math.abs(lhs - rhs) > 1e-6; if (!viole) continue;
-        const nop = op === '=' ? (lhs > rhs ? '<=' : '>=') : op; L[i] = ' ' + m[1] + ': ' + m[2] + ' ' + nop + ' ' + (Math.round(lhs * 10000) / 10000); toleres++;
+        const nop = op === '=' ? (lhs > rhs ? '<=' : '>=') : op;
+        if (op === '<=' && PLAF.has(m[1])) { // [2026-12-05 TRIM-PAR-POSTE] plafond trimestriel déjà dépassé au départ : chaque case en trop coûte, sans jamais aller au-delà du départ
+          const zq = 'zq' + i, exces = Math.round((lhs - rhs) * 10000) / 10000; L[i] = ' ' + m[1] + ': ' + m[2] + ' - ' + zq + ' <= ' + rhs; gen.push(zq); addObj(zq, W.plafondTrimHerite); C(zq, '<= ' + exces); }
+        else L[i] = ' ' + m[1] + ': ' + m[2] + ' ' + nop + ' ' + (Math.round(lhs * 10000) / 10000);
+        toleres++;
         if (tolereEx.length < 20) tolereEx.push(m[1] + ' ' + op + ' ' + rhs + ' → ' + lhs); } }
     // fenêtre libre : hors [deb, fin], tout est figé sur la solution de départ
     if (opts.init && opts.deb) { const I0 = opts.init.affectations || {}; const libre = c => c.dk >= opts.deb && c.dk <= opts.fin;

@@ -13189,6 +13189,58 @@ function postePlafondMoisSanitize(months,allowedKeys){
   if(done.length) console.log('⚖️ postePlafondMoisSanitize : '+done.length+' case(s) déplacée(s).',done);
   return done;
 }
+// ── [2026-12-05 TRIM-PAR-POSTE] Filet de fin de génération de la règle de fiche « max N fois ce poste par trimestre » ─────────────
+// Décision du Dr Sorce (05/12/2026) : la règle compte CHAQUE poste à part (« 1 par poste »), comme maxPostPerQuarterBlocks et l'onglet
+// Alertes. La pose et les passes la respectent déjà (constraintsBlock), mais rien ne rattrapait un dépassement (seul le plafond PAR MOIS
+// avait sa passe, maxPostRuleSanitize) : constaté sur le T2 2027 publié le 05/12 (Biémar, deux 16-00). Pour chaque médecin au-delà du
+// plafond dans un trimestre touché, la case la plus tardive des jours autorisés passe à un médecin pleinement éligible (_gradePosteTake :
+// transfert direct, puis échange de postes du jour, puis échange avec un jour voisin), le moins servi sur ce poste ce trimestre d'abord.
+// Jamais sur une case verrouillée, issue d'un desiderata, prioritaire ou partagée. Sans remplaçant : la case reste (pas de poste vide) et
+// le journal des écarts le signale. Retour arrière : PLAFOND_TRIM_SANITIZE_ON=false.
+const PLAFOND_TRIM_SANITIZE_ON=true;
+function plafondTrimestreSanitize(months,allowedKeys){
+  const done=[]; if(!PLAFOND_TRIM_SANITIZE_ON||!months||!months.length) return done;
+  const journal=(k,pid,docId,docName,detail)=>{ window._btViolations=window._btViolations||[];
+    window._btViolations.push({dk:k,postId:pid,docId:docId,docName:docName,type:'poste-plafond-trimestre',detail:detail}); };
+  const qs=new Map(); months.forEach(([y,m])=>{ const k=dkey(y,m,1); qs.set(quarterOf(k),k); });
+  docs.forEach(X=>{
+    if(X.active===false) return;
+    const pids=[]; docGetRules(X,'max_post_per_quarter').forEach(r=>(r.posts||[]).forEach(p=>{ if(pids.indexOf(p)<0) pids.push(p); }));
+    pids.forEach(pid=>{
+      const cap=quarterCapFor(X,pid), P=getPost(pid); if(cap==null||!P) return;
+      qs.forEach((dk0,q)=>{
+        const cpt=id=>quarterPostCount(id,pid,dk0);
+        for(let it=0;it<10&&cpt(X.id)>cap;it++){
+          const cells=Object.keys(shifts).filter(k=>quarterOf(k)===q&&(!allowedKeys||allowedKeys.has(k))&&(shifts[k]||{})[pid]===X.id&&!_adelineProtected(k,pid,X.id)).sort().reverse();
+          const recv=docs.filter(R=>R.id!==X.id&&R.active!==false&&!R.specialCase&&!/^TEST$/i.test(R.lastname||'')&&peutPoste(R,pid))
+            .sort((a,b)=>cpt(a.id)-cpt(b.id)||a.id-b.id);
+          let moved=false;
+          outer:
+          for(const k of cells){
+            for(const R of recv){
+              const avant=cpt(X.id); let sw=null; try{ sw=_gradePosteTake(k,pid,X,R); }catch(e){ sw=null; }
+              if(sw===null) continue;
+              const detail=(P.name||pid)+' du '+k+' : '+X.lastname+' → '+R.lastname+(sw?(sw.indexOf('@')>0?' (qui lui cède son '+sw.split('@')[0]+' du '+sw.split('@')[1]+')':' (qui lui cède son '+sw+' du '+k+')'):'')
+                +' (règle de fiche : '+cap+' par trimestre)';
+              done.push({dk:k,poste:pid,de:X.lastname,a:R.lastname,jour:sw||undefined});
+              journal(k,pid,R.id,R.firstname+' '+R.lastname,detail);
+              moved=cpt(X.id)<avant; break outer;
+            }
+          }
+          if(!moved) break;
+        }
+        const reste=cpt(X.id);
+        if(reste>cap){
+          const ks=Object.keys(shifts).filter(k=>quarterOf(k)===q&&(shifts[k]||{})[pid]===X.id).sort();
+          journal(ks[ks.length-1],pid,X.id,X.firstname+' '+X.lastname,(P.name||pid)+' : '+X.lastname+' en a '+reste+' au '+q
+            +' (règle de fiche : '+cap+' par trimestre) — aucun autre médecin pleinement éligible ne pouvait reprendre la case');
+        }
+      });
+    });
+  });
+  if(done.length) console.log('📐 plafondTrimestreSanitize : '+done.length+' case(s) déplacée(s).',done);
+  return done;
+}
 // [2026-10-19] Plafonds propres au 14-22 pour un médecin qui reprend un pm14 en fin de génération : plafond mensuel de
 // fiche (ex. Dabbour 4), 1 pm14 par semaine pour un généraliste (2 si pm14Priority), 1 par mois pour un assistant.
 function pm14CapsOk(doc,dk){
@@ -14704,6 +14756,15 @@ function solveurExtraire(months){
     E.weAvantConge=elig.concat(forcables,chainables).filter(function([ci,id]){ const d=actifs.find(function(x){ return x.id===id; }), c=demande[ci];
       return !!(d&&c&&gardeWeAvantConge(d,c.pid,c.dk)); }).map(function([ci,id]){ return ci+'|'+id; });
     E.plafondsMois=Object.keys(POSTE_PLAFOND_MOIS).filter(pid=>getPost(pid)&&POSTE_PLAFOND_MOIS[pid]!=null).map(pid=>({pid:pid,max:POSTE_PLAFOND_MOIS[pid]}));
+    // [2026-12-05 TRIM-PAR-POSTE] Règle de fiche « max N fois ce poste par trimestre » : cases déjà tenues dans le même trimestre civil
+    // HORS de la période (ex. avril quand on améliore juin seul), poste par poste — { 'AAAA-Tn': { pid: nombre } } par médecin concerné.
+    { const jSet=new Set(jours);
+      docsInfo.forEach(function(D){ const d=actifs.find(function(x){ return x.id===D.id; }); if(!d) return;
+        const pids=[]; docGetRules(d,'max_post_per_quarter').forEach(function(r){ (r.posts||[]).forEach(function(p){ if(pids.indexOf(p)<0) pids.push(p); }); });
+        if(!pids.length) return; const qs=new Set(jours.map(quarterOf)), h={};
+        Object.keys(shifts).forEach(function(k){ if(jSet.has(k)||!qs.has(quarterOf(k))) return;
+          pids.forEach(function(p){ if(onPost(k,p,d.id)){ const q=quarterOf(k); h[q]=h[q]||{}; h[q][p]=(h[q][p]||0)+1; } }); });
+        D.horsTrim=h; }); }
     E.gradesPostes=Object.keys(POSTE_GRADES).filter(pid=>getPost(pid)).map(pid=>{
       const R0=POSTE_GRADES[pid], rang={};
       actifs.forEach(d=>{ if(peutPoste(d,pid)) rang[d.id]=posteGradeRang(d,pid); });
@@ -15411,6 +15472,7 @@ async function confirmGenerate(){
     try{ R.gradePoste=gradePosteBalanceSanitize(months,new Set(_scopeKeys.filter(dk=>dk>=_todayDk))); }catch(e){ console.warn('gradePosteBalanceSanitize error:',e); }
     // [2026-12-04 POLY-MOIS] Plafond mensuel par médecin (Poly 1 fois par mois), sauf dernier recours (jours à venir).
     try{ R.plafondMois=postePlafondMoisSanitize(months,new Set(_scopeKeys.filter(dk=>dk>=_todayDk))); }catch(e){ console.warn('postePlafondMoisSanitize error:',e); }
+    try{ R.plafondTrim=plafondTrimestreSanitize(months,new Set(_scopeKeys.filter(dk=>dk>=_todayDk))); }catch(e){ console.warn('plafondTrimestreSanitize error:',e); } // [2026-12-05 TRIM-PAR-POSTE]
     try{ R.pm16Double=pm16DoubleSanitize(months); }catch(e){ console.warn('pm16DoubleSanitize error:',e); }
     // [2026-10-17] Dernier filet du poste 14-22 (non impératif, donc absent de finalHoleFill) : 2 trous en T1 2027 (22/03, 24/03).
     try{ R.pm14Fill=pm14HoleFill(months); }catch(e){ console.warn('pm14HoleFill error:',e); }
@@ -15483,6 +15545,7 @@ async function confirmGenerate(){
   try{ window.__n16Friday=n16FridayBalanceSanitize(months,new Set(_scopeKeys.filter(dk=>dk>=_todayDk))); }catch(e){ console.warn('n16FridayBalanceSanitize error:',e); }
   try{ window.__gradePoste=gradePosteBalanceSanitize(months,new Set(_scopeKeys.filter(dk=>dk>=_todayDk))); }catch(e){ console.warn('gradePosteBalanceSanitize error:',e); } // [2026-12-02 TRIPLE-ZERO] l'amélioration progressive peut aussi déplacer ces postes
   try{ window.__plafondMois=postePlafondMoisSanitize(months,new Set(_scopeKeys.filter(dk=>dk>=_todayDk))); }catch(e){ console.warn('postePlafondMoisSanitize error:',e); }
+  try{ window.__plafondTrim=plafondTrimestreSanitize(months,new Set(_scopeKeys.filter(dk=>dk>=_todayDk))); }catch(e){ console.warn('plafondTrimestreSanitize error:',e); } // [2026-12-05 TRIM-PAR-POSTE]
   // [2026-12-04 WE-AVANT-CONGE] les passes ci-dessus (équilibres refaits sur le tirage retenu) peuvent redonner une garde de WE avant un congé
   try{ const _wac=gardeWeAvantCongeSanitize(months,new Set(_scopeKeys.filter(dk=>dk>=_todayDk))); window.__gardeWeAvantConge=_wac; }catch(e){ console.warn('gardeWeAvantCongeSanitize error:',e); } // [2026-12-04 POLY-MOIS] idem pour le plafond mensuel de Poly
   // [2026-11-15 DEMI-GARDE-WE] demi-gardes de WE de jour (règle de fiche), une seule fois, sur le tirage retenu ; consignées dans le journal des écarts
