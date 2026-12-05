@@ -2631,6 +2631,27 @@ const POSTE_GRADES={
 // (dernier recours) et c'est écrit dans le journal des écarts. Solveur : chaque Poly au-delà du plafond coûte POIDS.plafondMois.
 // Retour arrière : vider la table.
 const POSTE_PLAFOND_MOIS={ poly:1 };
+// ── [2026-12-04 WE-AVANT-CONGE] Pas de garde le vendredi, le samedi ni le dimanche si le lundi suivant est en congé ──────────────
+// Règle affichée dans Règles globales › Congés (« ni le vendredi/samedi/dimanche précédant un congé débutant le lundi »), mais vérifiée
+// jusqu'ici dans UNE SEULE passe (boucle générale de generateAlgo). Les passes des gardes de WE, des nuits enchaînées, des 18-09, les
+// passes de fin et le solveur l'ignoraient : 19 cas dans le T2 2027 généré le 04/12 (1 semaine de congé de test par médecin).
+// Désormais une seule fonction, utilisée par : la boucle générale (refus), _adelineReason (toutes les passes de fin et l'amélioration
+// progressive : refus, toléré seulement pendant un repli), la passe de fin gardeWeAvantCongeSanitize (moteur_passes.js), le solveur
+// (coût POIDS.weAvantConge), le contrôle avant publication et l'onglet Alertes. Absence = tout type sauf pref et unavail_post (même
+// test que la règle de la veille d'une absence). Garde = isGardePost. Retour arrière : GARDE_WE_AVANT_CONGE_ON=false.
+const GARDE_WE_AVANT_CONGE_ON=true;
+// Lundi qui suit un vendredi, un samedi ou un dimanche ; null pour les autres jours.
+function gardeWeAvantCongeLundi(dk){
+  const w=new Date(dk+'T12:00:00').getDay(); if(w!==5&&w!==6&&w!==0) return null;
+  const m=new Date(dk+'T12:00:00'); m.setDate(m.getDate()+(w===5?3:w===6?2:1)); return m.toISOString().slice(0,10);
+}
+// Renvoie l'absence (indispos) qui couvre le lundi suivant si ce poste est une garde du vendredi au dimanche ; sinon null.
+function gardeWeAvantConge(doc,pid,dk){
+  if(!GARDE_WE_AVANT_CONGE_ON||!doc||!dk) return null;
+  const post=getPost(pid); if(!post||!isGardePost(post)) return null;
+  const lun=gardeWeAvantCongeLundi(dk); if(!lun) return null;
+  return indispos.find(function(i){ return i.docId===doc.id&&lun>=i.start&&lun<=(i.end||i.start)&&i.type!=='pref'&&i.type!=='unavail_post'; })||null;
+}
 // Rang du médecin pour ce poste : 0, 1, 2… ; -1 = son grade n'y a pas droit ; 0 pour un poste sans règle de grade.
 function posteGradeRang(doc,pid){
   const R=POSTE_GRADES[pid]; if(!R) return 0;
@@ -7154,7 +7175,8 @@ function renderStats(){
 const CTRL_AVANT_PUBLICATION_ON=true;
 const CTRL_TITRES={inconnu:'Médecin inconnu',absence:'Posté pendant une absence ou une indisponibilité',contrat:'Hors contrat',nonAutorise:'Poste non autorisé dans la fiche',
   ferme:'Poste fermé ce jour-là',interdit:'Poste interdit par une règle de fiche',refuse:'Poste refusé dans les desiderata',
-  jourIndispo:'Jour indisponible non respecté',double:'Double affectation',repos:'Repos non respecté'};
+  jourIndispo:'Jour indisponible non respecté',double:'Double affectation',repos:'Repos non respecté',
+  weAvantConge:'Garde le week-end avant un congé'}; // [2026-12-04 WE-AVANT-CONGE]
 function _ctrlPaireLegitime(doc,p1,p2,dk){
   if(LEGIT_COMBO_PAIRS.has(p1+','+p2)||LEGIT_COMBO_PAIRS.has(p2+','+p1)) return true;
   if(enchainementJourNuit(dk,p1,p2)) return true; // [2026-12-01 ECHANGE-ENCHAINEMENT] jour → nuit accepté par échange
@@ -7201,6 +7223,8 @@ function controlerPlanning(dkDebut,dkFin){
         if(essai(function(){ return constraintsBlock(doc,pid,dk); })) aj('interdit',pid,'');
         if(essai(function(){ return hasUnavailPost(doc.id,pid,dk); })) aj('refuse',pid,'');
         if(essai(function(){ return unavailDowBlocks(doc,pid,dk); })) aj('jourIndispo',pid,'');
+        // [2026-12-04 WE-AVANT-CONGE] garde du vendredi au dimanche alors que le lundi suivant est en congé (Règles globales › Congés)
+        try{ const _wac=gardeWeAvantConge(doc,pid,dk); if(_wac) aj('weAvantConge',pid,'lundi suivant en '+((TYPE_LABEL[_wac.type]||_wac.type)+' du '+formatDateAn(_wac.start)+' au '+formatDateAn(_wac.end||_wac.start)).toLowerCase()); }catch(e){}
         if(repos===null){ try{ repos=computeRepos(dk); }catch(e){ repos=new Set(); } }
         if(repos.has(doc.id)) aj('repos',pid,'en repos après une garde');
       });
@@ -7370,7 +7394,8 @@ function getAllConflicts(){
   // fermé, interdit, refusé, médecin inconnu) : mêmes contrôles que ceux faits avant la publication, pour le mois affiché.
   if(CTRL_AVANT_PUBLICATION_ON){
     try{ controlerPlanning(dkey(cy,cm,1),dkey(cy,cm,d2n)).forEach(a=>{
-      if(['inconnu','absence','nonAutorise','ferme','interdit','refuse'].includes(a.code)) result.push({type:'err',title:a.titre,desc:a.texte}); }); }
+      if(['inconnu','absence','nonAutorise','ferme','interdit','refuse'].includes(a.code)) result.push({type:'err',title:a.titre,desc:a.texte});
+      else if(a.code==='weAvantConge') result.push({type:'warn',title:a.titre,desc:a.texte}); }); } // [2026-12-04 WE-AVANT-CONGE]
     catch(e){ console.warn('[contrôle des règles] onglet Alertes :',e); }
   }
   for(let d=1;d<=d2n;d++){
@@ -13647,6 +13672,8 @@ function _adelineReason(alt,pid,dk,okSpecial,relax48){
   if(hardIndispoBlocks(alt,pid,dk)) return 'congé / absence / indispo';
   // [2026-11-14 GARDE-VEILLE-ABSENCE] à éviter ; tolérée seulement pendant un repli (comme l'espacement à 48 h), pour éviter un poste vide
   if(GARDE_VEILLE_ABSENCE_ON&&!_gardeSpacingRelaxed&&gardeVeilleAbsence(alt,pid,dk)) return 'garde la veille d\'une absence';
+  // [2026-12-04 WE-AVANT-CONGE] pas de garde du vendredi au dimanche si le lundi suivant est en congé ; tolérée seulement pendant un repli
+  if(!_gardeSpacingRelaxed&&gardeWeAvantConge(alt,pid,dk)) return 'garde du week-end avant un congé';
   if(unavailDowBlocks(alt,pid,dk)) return 'jour de la semaine indisponible';
   if(constraintsBlock(alt,pid,dk)) return 'règle de fiche (poste interdit)';
   if(gardeSpacingBlocks(alt,pid,dk)) return 'espacement de 72 h entre gardes';
@@ -13714,6 +13741,68 @@ function gardeVeilleAbsenceSanitize(months){
     }
   });
   if(done.length||gardees.length) console.log('🌙 gardeVeilleAbsenceSanitize : '+done.length+' garde(s) redistribuée(s), '+gardees.length+' tolérée(s) faute de remplaçant.',done,gardees);
+  return {done,gardees};
+}
+// ── [2026-12-04 WE-AVANT-CONGE] Passe de fin : garde du vendredi au dimanche alors que le lundi suivant est en congé ─────────────────
+// Règle des Règles globales › Congés (voir gardeWeAvantConge). Les passes qui posent les gardes de WE, les nuits enchaînées, les 18-09
+// et les passes de secours ne la connaissaient pas : 19 cas dans le T2 2027 du 04/12. Après toutes ces passes, chaque garde en cause
+// passe à un autre médecin pleinement éligible (_adelineStrictOk, qui connaît désormais la règle), le moins chargé en gardes du mois
+// d'abord : transfert direct, sinon échange contre son poste du jour ou d'un jour voisin (_gradePosteTake). Une nuit enchaînée part
+// avec son poste de jour (COORD → COORD-N, A → SATMU-N, B → SMUR-N). Jamais une case verrouillée, issue d'un desiderata, prioritaire
+// ou scindée, ni une garde imposée par une règle de fiche. Sans remplaçant, la garde reste (aucun poste vidé) et c'est écrit dans le
+// journal des écarts (« garde-we-avant-conge-toleree ») ; chaque déplacement aussi (« garde-we-avant-conge »).
+// allowedKeys (facultatif) : jours autorisés (après l'amélioration progressive : les jours à venir seulement).
+function gardeWeAvantCongeSanitize(months,allowedKeys){
+  const done=[], gardees=[]; if(!GARDE_WE_AVANT_CONGE_ON||!months||!months.length) return {done,gardees};
+  window._btViolations=window._btViolations||[];
+  const nomP=(pid,dk)=>{ const p=getPost(pid); return p?(postNameFor(p,dk)||p.name||pid):pid; };
+  const absTxt=a=>((TYPE_LABEL[a.type]||a.type)+' du '+a.start+' au '+(a.end||a.start)).toLowerCase();
+  const tolerer=(dk,pid,X,a,pourquoi)=>{ gardees.push({dk,pid,doc:X.lastname,pourquoi});
+    // 2e passage (après l'amélioration progressive) : une garde déjà signalée n'est pas réécrite dans le journal
+    if(window._btViolations.some(v=>v.type==='garde-we-avant-conge-toleree'&&v.dk===dk&&v.postId===pid&&v.docId===X.id)) return;
+    window._btViolations.push({dk,postId:pid,docId:X.id,docName:X.firstname+' '+X.lastname,type:'garde-we-avant-conge-toleree',
+      detail:nomP(pid,dk)+' du '+dk+' : '+X.lastname+' garde ce poste alors que le lundi suivant est en '+absTxt(a)+' — '+pourquoi+' (toléré, à vérifier)'}); };
+  months.forEach(([y,m])=>{
+    const d2=dim(y,m);
+    for(let d=1;d<=d2;d++){
+      const dk=dkey(y,m,d); if(allowedKeys&&!allowedKeys.has(dk)) continue;
+      const day=shifts[dk]; if(!day||!gardeWeAvantCongeLundi(dk)) continue;
+      Object.keys(day).forEach(pid=>{
+        const id=day[pid]; if(id==null) return;
+        const X=docs.find(x=>x.id===id); if(!X) return;
+        const a=gardeWeAvantConge(X,pid,dk); if(!a) return;
+        const dp=_NIGHT_DAY_PARTNER[pid];
+        const pids=(dp&&day[dp]===id)?[dp,pid]:[pid];           // nuit enchaînée : le poste de jour suit la nuit
+        if(pids.some(p=>_adelineProtected(dk,p,id))){ tolerer(dk,pid,X,a,'poste verrouillé, issu d\'un desiderata, prioritaire ou partagé'); return; }
+        if(nightHeldByRule(X,pid,dk)){ tolerer(dk,pid,X,a,'garde tenue par une règle de sa fiche'); return; }
+        // garde de WE (COORD-WE, SATMU-WE, SMUR-S/D, doublure D) : d'abord un médecin sans garde de WE le week-end d'avant ou d'après ni
+        // poste de WE la veille ou le lendemain (règles « pas de WE consécutifs »), le moins de gardes de WE ce mois-ci ; puis les autres
+        const weP=_WE_COUNT_ALL.includes(pid), mp=dk.slice(0,7);
+        const voisin=R=>weP&&(docHasAdjacentWeekendGarde(dk,R.id)||_weNearDay(R.id,dk));
+        const cands=docs.filter(R=>R.id!==id&&R.active!==false&&!R.specialCase&&!/^TEST$/i.test(R.lastname||'')&&pids.every(p=>peutPoste(R,p))
+          &&!(pids.length===2&&docAdjacentSameGroup(dk,pids[0],R.id)))
+          .map(R=>({R,v:voisin(R)?1:0,we:weP?_monthWEGardes(R.id,mp):0,g:gardeMonthLoad(R,dk)}))
+          .sort((a,b)=>a.v-b.v||a.we-b.we||a.g-b.g||a.R.id-b.R.id).map(c=>c.R);
+        let fait=null;
+        for(const R of cands){
+          if(pids.length===1){ let sw=null; try{ sw=_gradePosteTake(dk,pid,X,R); }catch(e){ sw=null; } if(sw===null) continue; fait={R,sw}; break; }
+          pids.forEach(p=>{ delete day[p]; });
+          let ok=false; try{ ok=pids.every(p=>_adelineStrictOk(R,p,dk)); }catch(e){ ok=false; }
+          pids.forEach(p=>{ day[p]=id; });
+          if(ok){ pids.forEach(p=>{ day[p]=R.id; }); fait={R,sw:''}; break; }
+          let sw=null; try{ sw=_dayPostSwap(dk,pids,X,R); }catch(e){ sw=null; }
+          if(sw){ day[sw]=id; pids.forEach(p=>{ day[p]=R.id; }); fait={R,sw}; break; }
+        }
+        if(!fait){ tolerer(dk,pid,X,a,'aucun remplaçant pleinement éligible'); return; }
+        const R=fait.R, sw=fait.sw;
+        const cede=sw?(sw.indexOf('@')>0?' (qui lui cède son '+nomP(sw.split('@')[0],sw.split('@')[1])+' du '+sw.split('@')[1]+')':' (qui lui cède son '+nomP(sw,dk)+')'):'';
+        done.push({dk,pid:pids.join('+'),de:X.lastname,a:R.lastname,contre:sw||undefined});
+        window._btViolations.push({dk,postId:pid,docId:R.id,docName:R.firstname+' '+R.lastname,type:'garde-we-avant-conge',
+          detail:pids.map(p=>nomP(p,dk)).join(' + ')+' du '+dk+' : '+X.lastname+' → '+R.lastname+cede+' ('+X.lastname+' est en '+absTxt(a)+')'});
+      });
+    }
+  });
+  if(done.length||gardees.length) console.log('🏖 gardeWeAvantCongeSanitize : '+done.length+' garde(s) redistribuée(s), '+gardees.length+' tolérée(s) faute de remplaçant.',done,gardees);
   return {done,gardees};
 }
 // ── [2026-11-15 GARDE-DERNIER-JOUR-CONTRAT] Passe de fin de génération ───────────────────────────────────────────────────────────
@@ -14610,6 +14699,10 @@ function solveurExtraire(months){
     // rang, par trimestre touché par la période : cases à décider (indices de demande), cases déjà tenues hors de ces cases (autres mois
     // du trimestre, cases figées) et part attendue de chacun (gradePostePoids, comme la passe de fin du moteur).
     // [2026-12-04 POLY-MOIS] Plafond mensuel par médecin (Poly 1 fois par mois) : chaque case au-delà coûte dans le solveur
+    // [2026-12-04 WE-AVANT-CONGE] Couples (case, médecin) qui donneraient une garde du vendredi au dimanche avant un lundi de congé :
+    // chacun coûte POIDS.weAvantConge dans le solveur (règle molle comme dans le moteur : un trou reste bien plus cher).
+    E.weAvantConge=elig.concat(forcables,chainables).filter(function([ci,id]){ const d=actifs.find(function(x){ return x.id===id; }), c=demande[ci];
+      return !!(d&&c&&gardeWeAvantConge(d,c.pid,c.dk)); }).map(function([ci,id]){ return ci+'|'+id; });
     E.plafondsMois=Object.keys(POSTE_PLAFOND_MOIS).filter(pid=>getPost(pid)&&POSTE_PLAFOND_MOIS[pid]!=null).map(pid=>({pid:pid,max:POSTE_PLAFOND_MOIS[pid]}));
     E.gradesPostes=Object.keys(POSTE_GRADES).filter(pid=>getPost(pid)).map(pid=>{
       const R0=POSTE_GRADES[pid], rang={};
@@ -15325,6 +15418,8 @@ async function confirmGenerate(){
     try{ R.gardeDernierJourContrat=gardeDernierJourContratSanitize(months); }catch(e){ console.warn('gardeDernierJourContratSanitize error:',e); }
     // [2026-11-14 GARDE-VEILLE-ABSENCE] Après toutes les passes qui posent des gardes : redistribuer celles qui débordent sur une absence
     try{ R.gardeVeilleAbsence=gardeVeilleAbsenceSanitize(months); }catch(e){ console.warn('gardeVeilleAbsenceSanitize error:',e); }
+    // [2026-12-04 WE-AVANT-CONGE] Après toutes les passes qui posent des gardes : pas de garde du vendredi au dimanche avant un lundi de congé
+    try{ R.gardeWeAvantConge=gardeWeAvantCongeSanitize(months); }catch(e){ console.warn('gardeWeAvantCongeSanitize error:',e); }
     // [2026-09-23] Filet de sécurité : une passe qui ignorerait encore les verrous ne doit pas pouvoir
     // changer un poste verrouillé. On le rétablit et on le signale (console + compteur du tirage).
     R.lockRestored=[];
@@ -15387,7 +15482,9 @@ async function confirmGenerate(){
   // [2026-11-21 N16-VENDREDI] l'amélioration progressive peut déplacer des n16 entre PH : équilibre des 18-09 du vendredi refait sur le tirage retenu (jours à venir)
   try{ window.__n16Friday=n16FridayBalanceSanitize(months,new Set(_scopeKeys.filter(dk=>dk>=_todayDk))); }catch(e){ console.warn('n16FridayBalanceSanitize error:',e); }
   try{ window.__gradePoste=gradePosteBalanceSanitize(months,new Set(_scopeKeys.filter(dk=>dk>=_todayDk))); }catch(e){ console.warn('gradePosteBalanceSanitize error:',e); } // [2026-12-02 TRIPLE-ZERO] l'amélioration progressive peut aussi déplacer ces postes
-  try{ window.__plafondMois=postePlafondMoisSanitize(months,new Set(_scopeKeys.filter(dk=>dk>=_todayDk))); }catch(e){ console.warn('postePlafondMoisSanitize error:',e); } // [2026-12-04 POLY-MOIS] idem pour le plafond mensuel de Poly
+  try{ window.__plafondMois=postePlafondMoisSanitize(months,new Set(_scopeKeys.filter(dk=>dk>=_todayDk))); }catch(e){ console.warn('postePlafondMoisSanitize error:',e); }
+  // [2026-12-04 WE-AVANT-CONGE] les passes ci-dessus (équilibres refaits sur le tirage retenu) peuvent redonner une garde de WE avant un congé
+  try{ const _wac=gardeWeAvantCongeSanitize(months,new Set(_scopeKeys.filter(dk=>dk>=_todayDk))); window.__gardeWeAvantConge=_wac; }catch(e){ console.warn('gardeWeAvantCongeSanitize error:',e); } // [2026-12-04 POLY-MOIS] idem pour le plafond mensuel de Poly
   // [2026-11-15 DEMI-GARDE-WE] demi-gardes de WE de jour (règle de fiche), une seule fois, sur le tirage retenu ; consignées dans le journal des écarts
   try{ const _dg=demiGardeWEPass(months,_scopeKeys); window.__demiGardeWE=_dg; if(_dg.length){ window._btViolations=(window._btViolations||[]).concat(_dg); console.log('[DEMI-GARDE-WE]',_dg); } }catch(e){ console.warn('demiGardeWEPass error:',e); }
   // [2026-11-16 D6-REPRODUCTIBLE] fiche de reproduction : avec les mêmes données, ces valeurs redonnent le même planning
@@ -19734,7 +19831,10 @@ function generateAlgo(ptargets, genYear, genMonth){
             const nextDK=nextDay.toISOString().slice(0,10);
             if(indispos.some(i=>i.docId===doc.id&&nextDK>=i.start&&nextDK<=i.end)) return false;
             // Règle étendue WE : pas de garde le vendredi/samedi/dimanche si le lundi suivant est en congé
-            if(isGardePost(post)){
+            // [2026-12-04 WE-AVANT-CONGE] même fonction que les passes de fin, le solveur et les contrôles (gardeWeAvantConge) ;
+            // les souhaits (pref) et les postes refusés (unavail_post) du lundi ne bloquent plus le week-end. Ancien test si la règle est coupée.
+            if(GARDE_WE_AVANT_CONGE_ON){ if(gardeWeAvantConge(doc,post.id,dk)) return false; }
+            else if(isGardePost(post)){
               const dkDow=new Date(dk+'T12:00:00').getDay(); // 0=dim, 5=ven, 6=sam
               if(dkDow===5||dkDow===6||dkDow===0){
                 const daysToMon=dkDow===5?3:dkDow===6?2:1;
@@ -19850,7 +19950,7 @@ function generateAlgo(ptargets, genYear, genMonth){
               const daysToMon=dkDow===5?3:dkDow===6?2:1;
               const monDay=new Date(dk+'T12:00:00');monDay.setDate(monDay.getDate()+daysToMon);
               const monDK=monDay.toISOString().slice(0,10);
-              const mondayIndispo=indispos.some(i=>i.docId===doc.id&&monDK>=i.start&&monDK<=i.end);
+              const mondayIndispo=GARDE_WE_AVANT_CONGE_ON?!!gardeWeAvantConge(doc,post.id,dk):indispos.some(i=>i.docId===doc.id&&monDK>=i.start&&monDK<=i.end); // [2026-12-04 WE-AVANT-CONGE]
               const annCap=underAnnualCap(doc,post,dk,0);
               const quota=gardeQuotaMonth(doc,gy,gm);
               const weMonthQuota=!doc.specialCase&&!isDoublurePost(post.id)&&post.optional&&(docWEMonth[doc.id]||0)>=quota.wePerMonth;

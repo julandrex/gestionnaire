@@ -22,6 +22,9 @@
     /* [2026-12-04 POLY-MOIS] plafond mensuel par médecin d'un poste (E.plafondsMois, ex. Poly 1 fois par mois) : chaque case au-delà coûte
        plafondMois ; règle molle (« sauf si pas d'autre choix ») : un trou reste bien plus cher (trou 10000). */
     plafondMois: 400,
+    /* [2026-12-04 WE-AVANT-CONGE] garde du vendredi au dimanche alors que le lundi suivant est en congé (E.weAvantConge, couples « case|médecin »
+       calculés par le gestionnaire avec gardeWeAvantConge) : chaque affectation coûte weAvantConge ; règle molle, un trou reste bien plus cher. */
+    weAvantConge: 1500,
     /* [2026-12-02 TRIPLE-ZERO] postes servis par grade : coût d'une case par rang en dessous du premier (2x TARD : généraliste 300, assistant 600)
        et coût de l'écart de charge du trimestre entre premiers rangs (par case d'écart pour un temps plein). */
     rangGrade: 300, equilibreGrade: 60 };
@@ -92,6 +95,8 @@
     // 2b. Circuit le lundi et le mardi réservé à quelques médecins (liste du gestionnaire)
     const CIRC_LM = ['DEGESVES', 'BUSCH', 'VAN BRUSSEL', 'STECKX'];
     xv.forEach(v => { if (v.c.pid === 'circuit' && (E.dow[v.c.dk] === 1 || E.dow[v.c.dk] === 2) && !CIRC_LM.includes(nomDe(v.d))) C(v.n, '= 0'); });
+    // [2026-12-04 WE-AVANT-CONGE] pas de garde du vendredi au dimanche avant un lundi de congé (coût, voir POIDS.weAvantConge)
+    { const WAC = new Set(E.weAvantConge || []); if (WAC.size) xv.forEach(v => { if (WAC.has(v.ci + '|' + v.d)) addObj(v.n, W.weAvantConge); }); }
     // demi-garde de WE de jour (règle de fiche we_half_day_month) ; HX = termes d'heures ajoutés en section 3
     const HX = {}; const DEMI = demiGarde({ E, W, parDoc, parCase, C, addObj, gen, bin, I, dayN, nxt, mi, M, HX, init: opts.init, deb: opts.deb, fin: opts.fin, log });
     // 3. heures, gardes, règles individuelles, doublures
