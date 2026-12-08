@@ -340,6 +340,8 @@ body{font-family:'IBM Plex Sans',sans-serif;background:var(--bg0);color:var(--t1
 .edit-btn:hover{background:var(--bg3);color:var(--t1);}
 .search-input{padding:7px 10px;border-radius:7px;border:1px solid var(--line2);background:var(--bg2);color:var(--t1);font-size:12px;font-family:inherit;width:200px;}
 .search-input:focus{outline:none;border-color:var(--accent);}
+/* [2026-12-08 MDP-RECHERCHE] champs de recherche en type="search" : même aspect qu'avant (pas de style natif) */
+.search-input[type=search],input.jlx-recherche[type=search]{-webkit-appearance:none;appearance:none;}
 .posts-list{display:flex;flex-direction:column;gap:8px;max-width:720px;}
 .post-card{background:var(--bg1);border:1px solid var(--line);border-radius:10px;padding:13px;}
 .post-card-top{display:flex;align-items:center;gap:8px;margin-bottom:6px;}
@@ -411,7 +413,7 @@ input[type=range]{accent-color:var(--accent);cursor:pointer;}
   /* Boutons plus grands pour le tactile */
   button{ min-height:36px; }
   .tb-btn{ min-height:32px; }
-  select, input[type="text"], input[type="date"], input[type="number"]{ font-size:16px; } /* évite le zoom iOS */
+  select, input[type="text"], input[type="search"], input[type="date"], input[type="number"]{ font-size:16px; } /* évite le zoom iOS */
 }
 @media (max-width: 480px){
   .topbar-title{ display:none; }
@@ -1362,7 +1364,7 @@ document.addEventListener('DOMContentLoaded',function(){
       <div class="toolbar">
         <span style="font-size:13px;font-weight:500;">Congés &amp; indisponibilités</span>
         <span style="display:inline-flex;align-items:center;gap:6px;"><button class="jx-btn" onclick="cgShiftYear(-1)" title="Année précédente">‹</button><b id="cg-year-lbl" class="jx-num" style="min-width:44px;text-align:center;"></b><button class="jx-btn" onclick="cgShiftYear(1)" title="Année suivante">›</button></span>
-        <input id="cg-search" class="finput" type="search" autocomplete="off" placeholder="🔍 Rechercher un médecin…" title="Filtrer par prénom ou nom (Échap pour effacer)"
+        <input id="cg-search" class="finput" type="search" name="jlx-filtre-conges" autocomplete="off" spellcheck="false" data-1p-ignore data-lpignore="true" data-form-type="other" placeholder="🔍 Rechercher un médecin…" title="Filtrer par prénom ou nom (Échap pour effacer)"
           oninput="renderConges()" onkeydown="if(event.key==='Escape'){this.value='';renderConges();}"
           style="width:220px;max-width:40vw;padding:6px 10px;font-size:12px;">
         <span id="cg-search-count" style="font-size:11px;color:var(--t3);"></span>
@@ -1408,7 +1410,7 @@ document.addEventListener('DOMContentLoaded',function(){
   <div class="view" id="view-docs">
     <div class="view-inner">
       <div class="toolbar">
-        <input class="search-input" type="text" placeholder="Rechercher…" oninput="renderDocs(this.value)" id="docs-search">
+        <input class="search-input" type="search" name="jlx-filtre-medecins" autocomplete="off" spellcheck="false" data-1p-ignore data-lpignore="true" data-form-type="other" placeholder="Rechercher…" oninput="renderDocs(this.value)" id="docs-search">
         <button class="tb-btn" onclick="printSyntheseMedecins()" style="background:var(--bg3);border:1px solid var(--line2);color:var(--t1);">📄 Synthèse PDF</button>
         <button class="tb-btn" onclick="exportAllIndivPDF()" style="background:var(--bg3);border:1px solid var(--line2);color:var(--accent);">🖨 Plannings trimestriels</button>
         <button class="tb-btn jlx-gen-only" onclick="_jlxImportOuvrir()" style="display:none;background:var(--bg3);border:1px solid var(--line2);color:var(--t1);" title="Importer des médecins depuis Excel ou un fichier CSV">📥 Importer</button><!-- [2026-10-28 générique A123] -->
@@ -1461,7 +1463,7 @@ document.addEventListener('DOMContentLoaded',function(){
           <button class="scope-tab" onclick="setSPScope('3m',this)">3 mois</button>
           <button class="scope-tab" onclick="setSPScope('year',this)">Année</button>
         </div>
-        <input class="search-input" id="sp-filter" type="text" placeholder="Filtrer médecins…" oninput="renderStatPost()" style="width:180px;">
+        <input class="search-input" id="sp-filter" type="search" name="jlx-filtre-stat" autocomplete="off" spellcheck="false" data-1p-ignore data-lpignore="true" data-form-type="other" placeholder="Filtrer médecins…" oninput="renderStatPost()" style="width:180px;">
         <button class="tb-ghost tb-btn" id="sp-compare-btn" onclick="toggleSPCompare()">⇄ Comparer</button>
         <button class="tb-ghost tb-btn" onclick="exportStatPostPDF()">⬇ Export PDF</button>
         <span id="sp-compare-hint" style="font-size:10px;color:var(--t3);display:none;">Cochez les médecins à comparer</span>
@@ -1541,7 +1543,7 @@ document.addEventListener('DOMContentLoaded',function(){
   <div style="padding:16px 20px;border-bottom:1px solid var(--line);display:flex;align-items:center;gap:12px;flex-wrap:wrap;">
     <span style="font-size:15px;font-weight:700;">&#x1F4DC; Logs d&#39;acc&egrave;s</span>
     <select id="logs-filter-action" onchange="renderLogs()" style="background:var(--bg3);color:var(--t1);border:1px solid var(--line2);border-radius:6px;padding:4px 8px;font-size:12px;"><option value="">Toutes actions</option><option value="login">login</option><option value="logout">logout</option><option value="view_planning">view_planning</option><option value="session_resume">session_resume</option><option value="pin_lockout">pin_lockout</option></select>
-    <input id="logs-filter-doc" type="text" placeholder="Filtrer médecin..." oninput="renderLogs()" style="background:var(--bg3);color:var(--t1);border:1px solid var(--line2);border-radius:6px;padding:4px 8px;font-size:12px;width:160px;">
+    <input id="logs-filter-doc" class="jlx-recherche" type="search" name="jlx-filtre-journal" autocomplete="off" spellcheck="false" data-1p-ignore data-lpignore="true" data-form-type="other" placeholder="Filtrer médecin..." oninput="renderLogs()" style="background:var(--bg3);color:var(--t1);border:1px solid var(--line2);border-radius:6px;padding:4px 8px;font-size:12px;width:160px;">
     <button onclick="loadLogs()" style="background:var(--accent);color:#fff;border:none;border-radius:6px;padding:5px 14px;font-size:12px;cursor:pointer;font-weight:600;">↻ Actualiser</button>
     <span id="logs-count" style="font-size:11px;color:var(--t3);margin-left:auto;"></span>
   </div>
@@ -1595,10 +1597,10 @@ document.addEventListener('DOMContentLoaded',function(){
     <h3>🔐 Configuration Administration</h3>
     <div id="admin-lock-screen" style="display:none;"><!-- [2026-11-23 P9-ROLE-PROPRIETAIRE] plus de code PIN : ces réglages s'ouvrent pour tout gestionnaire connecté -->
       <div style="font-size:12px;color:var(--t2);margin-bottom:12px;">Réglages ouverts à tout gestionnaire connecté.</div>
-      <div class="frow"><label class="flbl">Code PIN</label><input class="finput" id="admin-pin-input" type="password" placeholder="••••" onkeydown="if(event.key==='Enter')checkAdminPin()"></div>
+      <!-- [2026-12-08 MDP-RECHERCHE] l'ancien champ « Code PIN » (type="password", hors de tout formulaire) est retiré : resté caché dans la page,
+           il faisait prendre par Chrome et Edge chaque champ de recherche par nom pour un identifiant (menu « Mots de passe enregistrés »). -->
       <div class="mact">
-        <button class="tb-ghost tb-btn" onclick="closeModal('admin-modal')">Annuler</button>
-        <button class="tb-primary tb-btn" onclick="checkAdminPin()">Accéder</button>
+        <button class="tb-ghost tb-btn" onclick="closeModal('admin-modal')">Fermer</button>
       </div>
     </div>
     <div id="admin-settings-screen" style="display:none;">
@@ -6663,7 +6665,7 @@ function repModeBar(){
     +'<div class="rep-seg"><button onclick="lockAllMonth()" title="Verrouiller tous les postes du mois affiché — ils survivront à la régénération">🔒 Tout verrouiller</button>'
     +'<button onclick="unlockAllMonth()" title="Retirer tous les verrous du mois affiché">🔓 Tout déverrouiller</button></div>'
     +(planViewMode==='rep'
-      ?'<div class="rep-find"><input id="rep-find" type="search" placeholder="Rechercher un nom…" value="'+repEsc(repSearch)+'"'
+      ?'<div class="rep-find"><input id="rep-find" type="search" name="jlx-filtre-repartition" autocomplete="off" spellcheck="false" data-1p-ignore data-lpignore="true" data-form-type="other" placeholder="Rechercher un nom…" value="'+repEsc(repSearch)+'"'
         +' oninput="setRepSearch(this.value)" onkeydown="if(event.key===\'Escape\'){this.value=\'\';setRepSearch(\'\');}"'
         +' title="Met en évidence les cases d\'un médecin dans le mois affiché (Échap pour effacer)"><span id="rep-find-n"></span></div>'
       +'<div class="rep-tabs"><button class="'+(repTab===1?'on':'')+'" onclick="setRepTab(1)" title="Jour &amp; nuits">Plateau A</button>'
@@ -9108,6 +9110,7 @@ function openAdminPanel(){ // [2026-11-23 P9-ROLE-PROPRIETAIRE] plus de code PIN
 
 async function checkAdminPin(){
   const pinInput = document.getElementById('admin-pin-input');
+  if(!pinInput) return; // [2026-12-08 MDP-RECHERCHE] champ retiré : plus de code PIN depuis le 23/11
 
   // ── Vérifier le lockout brute-force ──
   const lockoutUntil = parseInt(localStorage.getItem(ADMIN_LOCKOUT_KEY)||'0');
@@ -31326,7 +31329,7 @@ function _fxReleveSection(c,o,ass,last,changed,vers){
   if(changed) h+='<div class="fx-note">Le planning de '+MONTHS[_fx.m]+' a changé depuis la validation de la version '+last.version+' : les chiffres ci-dessous diffèrent de ce qui a été validé. Validez une version corrigée avant d\'envoyer.</div>';
   if(c.ecarts.length) h+='<div class="fx-note err">Écart avec « Heures prestées » pour : '+escHtml(c.ecarts.join(' ; '))+'. À vérifier avant de valider.</div>';
   if(!c.rows.length) return h+'<div class="fx-empty">Aucune heure pour '+(ass?'les assistants':'les médecins')+' en '+mois+'.<br>Le tableau se remplit dès que le planning du mois contient des postes.</div>';
-  h+='<div class="fx-bar"><input class="finput" style="width:220px" type="search" placeholder="🔎 Chercher un nom…" value="'+escHtml(_fx.q||'')+'" oninput="factuFilter(this.value)"><span id="fx-count"></span><span style="flex:1"></span>'
+  h+='<div class="fx-bar"><input class="finput" style="width:220px" type="search" name="jlx-filtre-factu" autocomplete="off" spellcheck="false" data-1p-ignore data-lpignore="true" data-form-type="other" placeholder="🔎 Chercher un nom…" value="'+escHtml(_fx.q||'')+'" oninput="factuFilter(this.value)"><span id="fx-count"></span><span style="flex:1"></span>'
     +'<label><input type="checkbox" '+(o.detail?'checked':'')+' onchange="factuOpt(\'detail\',this.checked)"> '+(ass?'Détail jour par jour dans le PDF':'Une fiche par médecin dans le PDF')+'</label>'
     +(ass?'<label>Plafond par semaine <input class="finput" style="width:64px" type="number" value="'+o.max+'" onchange="factuOpt(\'max\',this.value)"> h</label>'
         +'<label>Moyenne sur 13 semaines <input class="finput" style="width:64px" type="number" value="'+o.avg+'" onchange="factuOpt(\'avg\',this.value)"> h</label>'
