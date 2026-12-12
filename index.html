@@ -1653,8 +1653,16 @@ document.addEventListener('DOMContentLoaded',function(){
     <h3 id="pick-title">Assigner un médecin</h3>
     <div style="font-size:11px;color:var(--t3);margin-bottom:12px;" id="pick-sub"></div>
     <div id="pick-diag" style="display:none;"></div>
+    <!-- [2026-12-12 ASSIGNER-RECHERCHE] filtre en direct sur le prénom et le nom (majuscules et accents ignorés) ; type="search" + name neutre : pas de menu « Mots de passe enregistrés » (voir 4c0e975) -->
+    <div style="display:flex;align-items:center;gap:8px;margin-bottom:8px;">
+      <input id="pick-search" class="finput jlx-recherche" type="search" name="jlx-filtre-assigner" autocomplete="off" spellcheck="false" data-1p-ignore data-lpignore="true" data-form-type="other" placeholder="🔍 Rechercher un médecin…" title="Filtrer par prénom ou nom (Échap pour effacer)"
+        oninput="pickFiltrer()" onkeydown="if(event.key==='Escape'&&this.value){event.preventDefault();event.stopPropagation();this.value='';pickFiltrer();}"
+        style="flex:1;min-width:0;padding:6px 10px;font-size:12px;">
+      <span id="pick-search-count" style="font-size:11px;color:var(--t3);white-space:nowrap;"></span>
+    </div>
     <div class="pick-head"><div style="flex:1;">Médecin</div><div class="pick-mtq"><div>Mois</div><div>Trim.</div><div>An</div></div><div style="width:150px;">Statut</div></div>
     <div class="pick-grid" id="pick-grid"></div>
+    <div id="pick-search-vide" style="display:none;font-size:12px;color:var(--t3);padding:10px 4px;">Aucun médecin ne correspond à cette recherche.</div>
     <div class="mact"><button class="tb-ghost tb-btn" onclick="closeModal('pick-modal')">Annuler</button></div>
   </div>
 </div>
@@ -7074,8 +7082,10 @@ function renderPlanning(){
         const doc=docId?docs.find(x=>x.id===docId):null;
         if(doc){
           const locked=isShiftLocked(dk,pid);
-          h+=`<td class="shift-cell filled${isWE(dk)?' we-col':''}" style="background:${post.color}1a;${locked?'box-shadow:inset 0 0 0 2px '+post.color+';':''}">
-            <div class="chip" style="color:${post.color};" title="${doc.firstname} ${doc.lastname}${_postStartChanges(post,dk)?' — '+postFullFor(post,dk):''}${locked?' — 🔒 verrouillé (survit à la régénération)':''}">
+          // [2026-12-12 FORCER-REPOS] case tenue par un médecin en repos post-garde (forçage) : signalée sur la case (contour rouge pointillé + infobulle)
+          const _reposKo=!!(reposAll[dk]&&reposAll[dk].has(docId));
+          h+=`<td class="shift-cell filled${isWE(dk)?' we-col':''}${_reposKo?' repos-ko':''}" style="background:${post.color}1a;${locked?'box-shadow:inset 0 0 0 2px '+post.color+';':''}${_reposKo?'outline:2px dashed var(--err);outline-offset:-2px;':''}">
+            <div class="chip" style="color:${post.color};" title="${doc.firstname} ${doc.lastname}${_postStartChanges(post,dk)?' — '+postFullFor(post,dk):''}${locked?' — 🔒 verrouillé (survit à la régénération)':''}${_reposKo?' — ⚠ repos post-garde non respecté':''}">
               <button class="chip-lock${locked?' on':''}" onclick="toggleShiftLock('${dk}','${pid}',event)" title="${locked?'Déverrouiller ce poste':'Verrouiller : ce poste survivra à la régénération'}">${locked?'🔒':'🔓'}</button>
               <span class="chip-ini" onclick="if(POURQUOI_ON)openPourquoiModal('${dk}','${pid}')" title="Pourquoi ce médecin ici ?" style="cursor:help;font-size:${doc.lastname.length<=5?10:doc.lastname.length<=7?9:doc.lastname.length<=9?8:7}px;">${doc.lastname.toUpperCase()}</span><!-- [2026-11-22 LOT5-POURQUOI] -->
               <button class="chip-del" onclick="removeShift('${dk}','${pid}',event)">✕</button>
@@ -8429,11 +8439,45 @@ function pickEligibility(doc,dk,pid,rs){
       }
     }
   }
-  // Repos et hors contrat sont incontournables — jamais forçables
-  const hardBlock=inRepos||outOfContract;
-  const clickable=!hardBlock&&(isN16?(!(inCg||notAllowed)&&!gardeSpacingBlocks(doc,pid,dk)&&!Object.entries(shifts[dk]||{}).find(([p2,d2])=>d2===doc.id&&p2!==pid)):avail);
+  // Hors contrat : incontournable — jamais forçable.
+  // [2026-12-12 FORCER-REPOS] Repos post-garde : plus jamais cliquable directement, mais FORÇABLE (demande du Dr Sorce),
+  // avec une confirmation qui nomme la garde de la veille (confirmerForcageRepos) ; l'alerte « Repos non respecté » reste.
+  const hardBlock=outOfContract;
+  const clickable=!hardBlock&&!inRepos&&(isN16?(!(inCg||notAllowed)&&!gardeSpacingBlocks(doc,pid,dk)&&!Object.entries(shifts[dk]||{}).find(([p2,d2])=>d2===doc.id&&p2!==pid)):avail);
   const forceable=!hardBlock&&!clickable;
   return {clickable,forceable,reason,reasonCode};
+}
+
+// [2026-12-12 FORCER-REPOS] Gardes qui mettent `docId` en repos le `dk` — même calcul que computeRepos :
+// poste à repos de la veille (J-1) ; le dimanche, aussi la garde de nuit ou le 16-00 du vendredi (J-2, pm14 exclu).
+// Renvoie [{dk,pid}] (vide si le médecin n'est pas en repos).
+function reposCauses(docId,dk){
+  const out=[];
+  const prev=prevDK(dk);
+  dayEntries(prev).forEach(function(e){ const p=getPost(e[0]); if(e[1]===docId&&p&&p.repos) out.push({dk:prev,pid:e[0]}); });
+  if(new Date(dk+'T12:00:00').getDay()===0){
+    const fri=prevDK(prev);
+    if(new Date(fri+'T12:00:00').getDay()===5)
+      dayEntries(fri).forEach(function(e){ const p=getPost(e[0]); if(e[1]===docId&&p&&((p.repos&&p.id!=='pm14')||p.id==='pm16')) out.push({dk:fri,pid:e[0]}); });
+  }
+  return out;
+}
+// Texte de l'alerte pour la confirmation : « repos post-garde après la garde COORD-N du 13 déc. (18:00–09:00) ».
+function reposCauseTexte(docId,dk){
+  const c=reposCauses(docId,dk);
+  if(!c.length) return 'repos post-garde';
+  return 'repos post-garde après '+c.map(function(x){ const p=getPost(x.pid);
+    return 'la garde '+(p?(postNameFor(p,x.dk)||p.name||x.pid):x.pid)+' du '+formatDate(x.dk)+(p?' ('+postStartFor(p,x.dk)+'–'+postEndFor(p,x.dk)+')':''); }).join(' et ');
+}
+// Confirmation avant de forcer un médecin en repos post-garde (fenêtre « Assigner » et « Remplacer un médecin absent »).
+// Renvoie true si le gestionnaire confirme.
+function confirmerForcageRepos(doc,dk,pid){
+  const post=getPost(pid);
+  const nom=doc?((doc.firstname||'')+' '+(doc.lastname||'')).trim():'Ce médecin';
+  return confirm('⚠️ Repos post-garde\n\n'+nom+' est en '+reposCauseTexte(doc&&doc.id,dk)+'.\n\n'
+    +'L\'affecter quand même sur '+(post?(postFullFor(post,dk)||post.full||pid):pid)+' le '+formatDate(dk)+' ?\n\n'
+    +'L\'alerte « Repos non respecté » restera signalée : onglet Alertes, case du planning et contrôle avant publication. '
+    +'La case sera verrouillée : la régénération (en conservant les postes verrouillés) et les passes du moteur ne la déplaceront pas.');
 }
 
 // ─────────────────────────────────────────────────────
@@ -8778,7 +8822,7 @@ function openPickModal(dk,pid){
     unavail_dow:4,    // indisponibilité récurrente déclarée (jour de semaine)
     already:5,        // déjà affecté ailleurs ce jour/le lendemain — double réservation
     leave:6,          // congé/absence formellement validé(e)
-    repos:7,          // repos post-garde — jamais forçable
+    repos:7,          // repos post-garde — forçable avec confirmation (2026-12-12), alerte gardée
     not_allowed:8,    // poste pas ouvert dans le profil — juste avant hors contrat
     out_of_contract:9 // hors contrat — jamais forçable
   };
@@ -8824,6 +8868,7 @@ function openPickModal(dk,pid){
     const rank=rankIndex[doc.id];
     const card=document.createElement('div');
     card.className='pick-item'+(clickable?'':' unavail');
+    card.dataset.nom=_pickNorm((doc.firstname||'')+' '+(doc.lastname||'')); // [2026-12-12 ASSIGNER-RECHERCHE]
     if(clickable) card.onclick=()=>pickDoc(doc.id);
     const rankBadge=rank?('<div style="margin-bottom:2px;font-size:9px;font-weight:700;padding:2px 7px;border-radius:10px;white-space:nowrap;display:inline-block;'
       +(rank===1?'background:var(--ok,#22c55e);color:#04150a;':'background:var(--bg2);color:var(--t3);border:1px solid var(--line2);')
@@ -8842,7 +8887,29 @@ function openPickModal(dk,pid){
   pickGrid.querySelectorAll('.force-btn').forEach(btn=>{
     btn.addEventListener('click',e=>{e.stopPropagation();pickDoc(parseInt(btn.dataset.id));});
   });
+  // [2026-12-12 ASSIGNER-RECHERCHE] champ vidé à chaque ouverture ; focus direct sauf sur écran tactile (clavier qui couvrirait la liste)
+  const _ps=document.getElementById('pick-search');
+  if(_ps) _ps.value='';
+  pickFiltrer();
   openModal('pick-modal');
+  try{ if(_ps&&!(window.matchMedia&&window.matchMedia('(pointer:coarse)').matches)) setTimeout(function(){ try{ _ps.focus(); }catch(e){} },30); }catch(e){}
+}
+// [2026-12-12 ASSIGNER-RECHERCHE] Recherche d'un médecin : minuscules, sans accents, espaces simples.
+function _pickNorm(s){ return String(s||'').normalize('NFD').replace(/[̀-ͯ]/g,'').replace(/\s+/g,' ').trim().toLowerCase(); }
+// Vrai si chaque mot tapé se trouve dans le prénom + nom (dans n'importe quel ordre : « canbay gul » trouve Gulay CANBAY).
+function _pickNomCorrespond(nomNorm,q){ const mots=_pickNorm(q).split(' ').filter(Boolean); return mots.every(function(m){ return String(nomNorm||'').indexOf(m)>=0; }); }
+// Filtre en direct la liste de la fenêtre « Assigner » (n'enlève rien : masque seulement les lignes).
+function pickFiltrer(){
+  const inp=document.getElementById('pick-search'), grid=document.getElementById('pick-grid');
+  if(!grid) return;
+  const q=inp?inp.value:'';
+  const items=grid.querySelectorAll('.pick-item');
+  let vus=0;
+  items.forEach(function(el){ const ok=!q||_pickNomCorrespond(el.dataset.nom,q); el.style.display=ok?'':'none'; if(ok) vus++; });
+  const cnt=document.getElementById('pick-search-count');
+  if(cnt) cnt.textContent=_pickNorm(q)?(vus+' / '+items.length):'';
+  const vide=document.getElementById('pick-search-vide');
+  if(vide) vide.style.display=(_pickNorm(q)&&!vus&&items.length)?'':'none';
 }
 
 function pickDoc(docId){
@@ -8863,11 +8930,16 @@ function pickDoc(docId){
       return;
     }
   }
+  // [2026-12-12 FORCER-REPOS] Médecin en repos post-garde : confirmation qui nomme la garde de la veille, puis la case est verrouillée
+  // (la régénération qui conserve les verrous et les passes du moteur ne la déplacent pas). L'alerte « Repos non respecté » reste.
+  const _forceRepos=!!pickedDoc&&computeRepos(dk).has(docId);
+  if(_forceRepos&&!confirmerForcageRepos(pickedDoc,dk,pid)) return;
   if(!shifts[dk]) shifts[dk]={};
   shifts[dk][pid]=docId;
   // [2026-07-30] si la case était verrouillée, garder le verrou synchronisé avec le nouveau titulaire
   const _lk=lockedShifts.find(function(L){return L.dk===dk&&L.pid===pid;});
   if(_lk){ _lk.docId=docId; saveLockedShifts(); }
+  else if(_forceRepos){ lockedShifts.push({dk:dk,pid:pid,docId:docId}); saveLockedShifts(); }
   const post=getPost(pid);
   const doc=docs.find(d=>d.id===docId);
   if(post&&post.chain&&!shifts[dk][post.chain]){
@@ -10953,6 +11025,9 @@ function reposViolationRescue(months){
       Object.entries(day).forEach(([pid,docId])=>{
         if(docId==null||!repos.has(docId)) return;
         if(_isPriorityCell(dk,pid,docId)) return; // [2026-07-30] garde prioritaire : ne pas déplacer
+        // [2026-12-12 FORCER-REPOS] case verrouillée (ex. repos post-garde FORCÉ par le gestionnaire) : choix délibéré, ne pas la
+        // réattribuer en silence. Avant, la passe la donnait à un autre puis le filet des verrous la rétablissait. L'alerte reste.
+        if(window._keepLocked&&isShiftLocked(dk,pid)) return;
         const doc=docs.find(x=>x.id===docId);
         if(!doc) return;
         const post=getPost(pid);
@@ -30105,7 +30180,9 @@ if('serviceWorker' in navigator){
       faire la nuit passent en tête (dans l'ordre du moteur) ; sur la nuit, le médecin du jour est
       proposé en premier s'il peut l'enchaîner ; changer le jour fait suivre la nuit si possible ;
     · TOUS les médecins sont proposés : éligibles (classement du moteur), puis hors règles avec la
-      raison et un bouton « Forcer » comme dans « Assigner » (repos et hors contrat : jamais) ;
+      raison et un bouton « Forcer » comme dans « Assigner » (hors contrat : jamais ; repos post-garde :
+      forçable depuis le 12/12 avec confirmation, case verrouillée, alerte gardée) ;
+    · [2026-12-12] champ « Rechercher un médecin… » au-dessus des candidats (prénom/nom, sans accents) ;
     · poste verrouillé : libéré, le verrou passe au remplaçant ; poste partagé : le remplaçant
       reprend la part de l'absent ; postes exceptionnels : signalés, à traiter à la main.
    Réversible (« Annuler tout ») : instantané de shifts, sharedShifts, lockedShifts, indispos et
@@ -30117,7 +30194,7 @@ let _rpl=null, _rplSel=0;
 const RPL_PENDING_KEY='planningURG_rplPending';
 const RPL_TYPES=[['absent','Absence prolongée'],['conge','Congés annuels'],['formation','Formation / Congrès'],['cs','Congé scientifique'],['autre','Autre']];
 // Ordre des candidats hors règles : même échelle que REASON_SEVERITY d'openPickModal (du moins grave au plus grave)
-const RPL_SEV={quota:1,rule:2,constraint:3,unavail_dow:4,already:5,leave:6,not_allowed:8};
+const RPL_SEV={quota:1,rule:2,constraint:3,unavail_dow:4,already:5,leave:6,repos:7,not_allowed:8};
 const RPL_DOW=['dim','lun','mar','mer','jeu','ven','sam'];
 function _rplE(s){ return String(s==null?'':s).replace(/[&<>"']/g,c=>({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c])); }
 function _rplDoc(id){ return docs.find(x=>x.id===id)||null; }
@@ -30247,7 +30324,8 @@ function _rplCountGroup(p){
 //   ranked  : éligibles, classement du moteur (chaînables en tête pour un jour enchaîné ;
 //             médecin du jour en tête pour une nuit s'il peut l'enchaîner)
 //   forced  : hors règles, forçables (raison affichée), comme le bouton « Forcer » d'« Assigner »
-//   blocked : jamais assignables (repos post-garde, hors contrat, médecin absent, partenaire du partage)
+//   blocked : jamais assignables (hors contrat, médecin absent, partenaire du partage) ; [2026-12-12] le repos
+//             post-garde passe dans « forced » (confirmation + verrou, voir rplPick/_rplSet)
 function rplCandidates(it){
   const dk=it.dk, pid=it.pid, post=getPost(pid);
   const res={ranked:[],forced:[],blocked:[]};
@@ -30298,13 +30376,18 @@ function rplCandidates(it){
 }
 
 // ── Écritures (toujours après l'instantané) ──
+// [2026-12-12 FORCER-REPOS] Un médecin en repos post-garde FORCÉ sur la case : la case est verrouillée (comme dans « Assigner »),
+// pour que la régénération et les passes du moteur ne la déplacent pas. Si un autre médecin la reprend ensuite, ce verrou
+// ajouté est retiré (la case n'était pas verrouillée avant le remplacement : rplApply a libéré les verrous d'origine).
+function _rplReposForce(it,id,forced){ return !!forced&&id!=null&&computeRepos(it.dk).has(id); }
 function _rplSet(it,id,forced){
   const dk=it.dk;
   if(!shifts[dk]) shifts[dk]={};
-  if(it.shared==='holder'){ if(id==null) return; shifts[dk][it.pid]=id; if(it.wasLocked) _rplLock(dk,it.pid,id); }
+  const rf=_rplReposForce(it,id,forced);
+  if(it.shared==='holder'){ if(id==null) return; shifts[dk][it.pid]=id; if(it.wasLocked||rf) _rplLock(dk,it.pid,id); else _rplUnlock(dk,it.pid); }
   else if(it.shared==='second'){ if(id==null) return; sharedShifts[dk][it.pid].docId2=id; }
   else if(id==null){ delete shifts[dk][it.pid]; _rplUnlock(dk,it.pid); }
-  else { shifts[dk][it.pid]=id; if(it.wasLocked) _rplLock(dk,it.pid,id); }
+  else { shifts[dk][it.pid]=id; if(it.wasLocked||rf) _rplLock(dk,it.pid,id); else _rplUnlock(dk,it.pid); }
   it.assigned=id; it.forced=!!forced;
 }
 function rplPersist(){
@@ -30385,6 +30468,8 @@ function rplApply(){
 // Choix manuel sur une ligne (id null = laisser vide)
 function rplPick(idx,id,forced){
   const r=_rpl, it=r&&r.items[idx]; if(!it) return;
+  // [2026-12-12 FORCER-REPOS] forcer un médecin en repos post-garde : confirmation qui nomme la garde de la veille
+  if(_rplReposForce(it,id,forced)&&!confirmerForcageRepos(_rplDoc(id),it.dk,it.pid)) return;
   const before=it.assigned;
   _rplSet(it,id,forced);
   // Le jour change : si la nuit liée était enchaînée avec l'ancien médecin du jour, elle suit le
@@ -30567,7 +30652,8 @@ function _rplRenderCands(c){
   const hoursTxt=x=>x.h+' h'+(x.n==null||!grp?'':' · '+grp.fmt(x.n));
   const row=(x,extra,action,muted)=>{
     const cur=x.id===it.assigned, clickable=!!action&&!cur, tag=clickable?'button':'div';
-    return '<'+tag+(clickable?' type="button" onclick="'+action+'"':'')+' style="display:block;width:100%;text-align:left;font:inherit;color:inherit;background:none;border:none;display:flex;align-items:center;gap:10px;padding:6px 8px;border-radius:6px;margin-bottom:2px;'
+    const d=_rplDoc(x.id), nom=_pickNorm(d?((d.firstname||'')+' '+(d.lastname||'')):''); // [2026-12-12 ASSIGNER-RECHERCHE]
+    return '<'+tag+' data-rpl-nom="'+_rplE(nom)+'"'+(clickable?' type="button" onclick="'+action+'"':'')+' style="display:block;width:100%;text-align:left;font:inherit;color:inherit;background:none;border:none;display:flex;align-items:center;gap:10px;padding:6px 8px;border-radius:6px;margin-bottom:2px;'
       +(cur?'background:var(--bg3);outline:1px solid var(--accent);':'')+(clickable?'cursor:pointer;':'')+(muted?'opacity:.55;':'')+'">'
       +'<span style="flex:1;min-width:0;font-size:12px;"><strong>'+_rplE(_rplName(x.id))+'</strong>'+(cur?' <span style="font-size:10px;color:var(--accent);">● actuel</span>':'')+'</span>'
       +extra
@@ -30580,7 +30666,15 @@ function _rplRenderCands(c){
   else if(it.kind==='night') chainNote='Nuit enchaînée à '+_rplPostName(it.dayPid)+' : le médecin du jour est proposé en premier s\'il peut l\'enchaîner.';
   let html='<div style="font-size:14px;font-weight:600;">'+_rplDay(it.dk)+' · '+_rplE(p?postFullFor(p,it.dk):it.pid)+'</div>'
     +'<div style="font-size:11px;color:var(--t3);margin-top:2px;">'+(p?_rplE(postStartFor(p,it.dk)+'–'+postEndFor(p,it.dk)):'')+(chainNote?' · '+chainNote:'')+'</div>'
-    +(it.shared?'':'<div style="margin-top:8px;"><button class="tb-ghost tb-btn" style="font-size:11px;"'+(it.assigned==null?' disabled':'')+' onclick="rplPick('+_rplSel+',null,false)">Laisser vide</button></div>');
+    +(it.shared?'':'<div style="margin-top:8px;"><button class="tb-ghost tb-btn" style="font-size:11px;"'+(it.assigned==null?' disabled':'')+' onclick="rplPick('+_rplSel+',null,false)">Laisser vide</button></div>')
+    // [2026-12-12 ASSIGNER-RECHERCHE] recherche d'un médecin parmi tous les candidats (le texte tapé est gardé d'un poste à l'autre)
+    +'<div style="display:flex;align-items:center;gap:8px;margin-top:10px;">'
+    +'<input id="rpl-search" class="finput jlx-recherche" type="search" name="jlx-filtre-remplacement" autocomplete="off" spellcheck="false" data-1p-ignore data-lpignore="true" data-form-type="other"'
+    +' placeholder="🔍 Rechercher un médecin…" title="Filtrer par prénom ou nom (Échap pour effacer)" value="'+_rplE(_rplFiltre)+'"'
+    +' oninput="rplFiltrer(this.value)" onkeydown="if(event.key===\'Escape\'&&this.value){event.preventDefault();event.stopPropagation();this.value=\'\';rplFiltrer(\'\');}"'
+    +' style="flex:1;min-width:0;padding:6px 10px;font-size:12px;">'
+    +'<span id="rpl-search-count" style="font-size:11px;color:var(--t3);white-space:nowrap;"></span></div>'
+    +'<div id="rpl-search-vide" style="display:none;font-size:12px;color:var(--t3);margin-top:8px;">Aucun médecin ne correspond à cette recherche.</div>';
   html+=secTitle('Éligibles — classement du moteur',c.ranked.length,'Même ordre que la fenêtre « Assigner ». Cliquez pour affecter. Heures'+(grp?' et '+grp.title:'')+' : déjà au planning ce mois-ci, sans ce poste ; survolez-les pour la cible.');
   html+=c.ranked.length?c.ranked.map((x,i)=>row(x,
       (i===0?_rplBadge('★ proposé','var(--ok)')+' ':'')
@@ -30594,10 +30688,27 @@ function _rplRenderCands(c){
       +(x.id===it.assigned?'':'<button class="tb-ghost tb-btn" style="font-size:10px;padding:2px 8px;border-color:var(--warn);color:var(--warn);" onclick="event.stopPropagation();rplPick('+_rplSel+','+x.id+',true)">Forcer</button>'),
       null,false)).join('');
   if(c.blocked.length){
-    html+='<details style="margin-top:12px;"><summary style="font-size:10px;font-weight:700;color:var(--t3);text-transform:uppercase;letter-spacing:.5px;cursor:pointer;">Jamais assignables ('+c.blocked.length+') — repos post-garde, hors contrat…</summary>'
+    html+='<details id="rpl-bloques" style="margin-top:12px;"><summary style="font-size:10px;font-weight:700;color:var(--t3);text-transform:uppercase;letter-spacing:.5px;cursor:pointer;">Jamais assignables ('+c.blocked.length+') — hors contrat, médecin absent…</summary>'
       +c.blocked.map(x=>row(x,'<span style="font-size:11px;color:var(--t3);">'+_rplE(x.reason)+'</span>',null,true)).join('')+'</details>';
   }
   host.innerHTML=html;
+  rplFiltrer(_rplFiltre);
+}
+// [2026-12-12 ASSIGNER-RECHERCHE] Filtre en direct les candidats (éligibles, hors règles, jamais assignables) sur le prénom et le nom,
+// sans majuscules ni accents (mêmes fonctions que la fenêtre « Assigner » : _pickNorm, _pickNomCorrespond). Masque seulement.
+let _rplFiltre='';
+function rplFiltrer(q){
+  _rplFiltre=String(q==null?'':q);
+  const host=document.getElementById('rpl-cands'); if(!host) return;
+  const actif=!!_pickNorm(_rplFiltre);
+  const rows=host.querySelectorAll('[data-rpl-nom]');
+  let vus=0;
+  rows.forEach(function(el){ const ok=!actif||_pickNomCorrespond(el.getAttribute('data-rpl-nom'),_rplFiltre); el.style.display=ok?'flex':'none'; if(ok) vus++; });
+  // une recherche ouvre la liste repliée « Jamais assignables » si un médecin cherché s'y trouve
+  const bl=document.getElementById('rpl-bloques');
+  if(bl&&actif&&Array.prototype.some.call(bl.querySelectorAll('[data-rpl-nom]'),function(el){ return el.style.display!=='none'; })) bl.open=true;
+  const cnt=document.getElementById('rpl-search-count'); if(cnt) cnt.textContent=actif?(vus+' / '+rows.length):'';
+  const vide=document.getElementById('rpl-search-vide'); if(vide) vide.style.display=(actif&&!vus&&rows.length)?'':'none';
 }
 // Rappel au chargement : un remplacement non terminé reste annulable
 setTimeout(function(){
